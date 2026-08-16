@@ -120,6 +120,9 @@ def build_oss_config(flags: dict[str, str]) -> tuple[dict, dict[str, str]]:
         llm_config["is_reasoning_model"] = True
     embedder_id, embedder_def, embedder_config = _model_block(flags, EMBEDDER_PROVIDERS, "oss_embedder")
     dims = KNOWN_DIMS.get(embedder_config["model"])
+    if embedder_id == "qwen3_huggingface":
+        dims = embedder_def["dims"]
+        embedder_config["model_kwargs"] = {"local_files_only": True}
     if dims:
         embedder_config["embedding_dims"] = dims
     vector_id = flags.get("oss_vector", "qdrant")

@@ -10,7 +10,8 @@ import pytest
 pytest.importorskip("mem0", reason="requires the existing mem0 extra")
 
 
-def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path):
+@pytest.mark.parametrize("embedder_provider", ["ollama", "qwen3_huggingface"])
+def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path, embedder_provider):
     mem0_dir = tmp_path / "mem0"
     monkeypatch.setenv("MEM0_DIR", str(mem0_dir))
     monkeypatch.setenv("OPENAI_API_KEY", "environment-openai-sentinel")
@@ -18,7 +19,7 @@ def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path)
 
     import openai
     from mem0.memory import main as memory_main
-    from mem0.utils.factory import LlmFactory
+    from mem0.utils.factory import EmbedderFactory, LlmFactory
 
     from plugins.memory.mem0._backend import OSSBackend
     from plugins.memory.mem0._openai_llm import DirectOpenAILLM
@@ -62,11 +63,20 @@ def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path)
         dict(LlmFactory.provider_to_class),
     )
     monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
-    monkeypatch.setattr(
-        memory_main.EmbedderFactory,
-        "create",
-        lambda *_args, **_kwargs: object(),
-    )
+    original_huggingface = EmbedderFactory.provider_to_class["huggingface"]
+    embeddings = []
+    if embedder_provider == "qwen3_huggingface":
+        from plugins.memory.mem0 import _qwen3_embedder
+
+        class LocalQwenEncoder:
+            def __init__(self, config):
+                embeddings.append(config)
+
+        monkeypatch.setattr(_qwen3_embedder, "Qwen3Embedding", LocalQwenEncoder)
+    else:
+        monkeypatch.setattr(
+            memory_main.EmbedderFactory, "create", lambda *_args, **_kwargs: object(),
+        )
     monkeypatch.setattr(
         memory_main.VectorStoreFactory,
         "create",
@@ -77,7 +87,7 @@ def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path)
     monkeypatch.setattr(memory_main, "capture_event", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         OSSBackend,
-        "_recreate_collection_if_dims_changed",
+        "_validate_collection_dims",
         staticmethod(lambda *_args, **_kwargs: None),
     )
 
@@ -108,6 +118,13 @@ def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path)
             },
         },
     }
+    if embedder_provider == "qwen3_huggingface":
+        config["embedder"] = {
+            "provider": embedder_provider,
+            "config": {"model": str(tmp_path / "local-qwen"), "embedding_dims": 2560,
+                       "model_kwargs": {"local_files_only": True}},
+        }
+    config["history_db_path"] = str(tmp_path / "profile-history.sqlite")
     original_config = copy.deepcopy(config)
     environment = dict(os.environ)
 
@@ -116,6 +133,12 @@ def test_openai_backend_uses_real_mem0_config_and_factory(monkeypatch, tmp_path)
         [{"role": "user", "content": "remember tea"}]
     )
 
+    assert backend._memory.config.history_db_path == config["history_db_path"]
+    assert EmbedderFactory.provider_to_class["huggingface"] == original_huggingface
+    if embedder_provider == "qwen3_huggingface":
+        assert len(embeddings) == 1
+        assert embeddings[0].embedding_dims == 2560
+        assert embeddings[0].model_kwargs == {"local_files_only": True}
     assert isinstance(backend._memory.llm, DirectOpenAILLM)
     assert len(clients) == 1
     assert clients[0].api_key == "configured-openai-sentinel"

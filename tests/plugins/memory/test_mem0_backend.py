@@ -601,6 +601,343 @@ class TestOSSBackend:
         assert state.clients == []
         assert raw == before
 
+    def test_remote_qdrant_allows_explicit_null_local_path(self, monkeypatch):
+        import sys
+        import types
+
+        captured = {}
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                captured.update(config)
+                return FakeOSSMemory()
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        raw = {
+            "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "openai",
+                "config": {"model": "local-embedder"},
+            },
+            "vector_store": {
+                "provider": "qdrant",
+                "config": {
+                    "host": "127.0.0.1",
+                    "port": 6333,
+                    "path": None,
+                },
+            },
+        }
+
+        OSSBackend(raw)
+
+        assert captured["vector_store"]["config"]["path"] is None
+
+    def test_local_qwen3_provider_is_scoped_to_mem0_construction(self, monkeypatch, tmp_path):
+        import sys
+        import types
+
+        original_embedder = "mem0.embeddings.huggingface.HuggingFaceEmbedding"
+
+        class EmbedderFactory:
+            provider_to_class = {"huggingface": original_embedder}
+
+        captured = {}
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                captured["config"] = copy.deepcopy(config)
+                captured["factory_during_init"] = EmbedderFactory.provider_to_class["huggingface"]
+                return FakeOSSMemory()
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        stub_utils = types.ModuleType("mem0.utils")
+        stub_factory = types.ModuleType("mem0.utils.factory")
+        stub_factory.EmbedderFactory = EmbedderFactory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setitem(sys.modules, "mem0.utils", stub_utils)
+        monkeypatch.setitem(sys.modules, "mem0.utils.factory", stub_factory)
+
+        raw = {
+            "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "qwen3_huggingface",
+                "config": {
+                    "model": str(tmp_path),
+                    "embedding_dims": 2560,
+                    "model_kwargs": {"local_files_only": True},
+                },
+            },
+            "vector_store": {"provider": "qdrant", "config": {}},
+            "history_db_path": str(tmp_path / "history.db"),
+        }
+        before = copy.deepcopy(raw)
+
+        OSSBackend(raw)
+
+        assert captured["factory_during_init"] == (
+            "plugins.memory.mem0._qwen3_embedder.Qwen3Embedding"
+        )
+        assert EmbedderFactory.provider_to_class["huggingface"] == original_embedder
+        assert captured["config"]["embedder"]["provider"] == "huggingface"
+        assert captured["config"]["history_db_path"] == str(tmp_path / "history.db")
+        assert raw == before
+
+    def test_local_hybrid_runtime_is_proven_before_mem0_construction(self, monkeypatch, tmp_path):
+        import sys
+        import types
+
+        events = []
+
+        def assert_ready(config):
+            events.append(("hybrid", copy.deepcopy(config)))
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                events.append(("memory", copy.deepcopy(config)))
+                memory = FakeOSSMemory()
+                memory.vector_store = types.SimpleNamespace(
+                    _has_bm25_slot=True,
+                    _get_bm25_encoder=lambda: object(),
+                )
+                return memory
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setattr(
+            "plugins.memory.mem0._local_hybrid.assert_local_hybrid_runtime_ready",
+            assert_ready,
+        )
+        hybrid = {
+            "provider": "fastembed",
+            "model": "Qdrant/bm25",
+            "cache_path": str(tmp_path),
+            "local_files_only": True,
+            "spacy_model": "en_core_web_sm",
+        }
+
+        OSSBackend({
+            "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "openai",
+                "config": {"model": "text-embedding-3-small"},
+            },
+            "vector_store": {"provider": "qdrant", "config": {}},
+            "hybrid": hybrid,
+        })
+
+        assert events[0] == ("hybrid", hybrid)
+        assert events[1][0] == "memory"
+        assert "hybrid" not in events[1][1]
+
+    def test_incompatible_qdrant_collection_fails_closed_without_deleting(self, monkeypatch):
+        import sys
+        import types
+        from types import SimpleNamespace
+
+        deleted = []
+
+        class FakeQdrantClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def collection_exists(self, collection_name):
+                return True
+
+            def get_collection(self, collection_name):
+                return SimpleNamespace(
+                    config=SimpleNamespace(
+                        params=SimpleNamespace(vectors=SimpleNamespace(size=768))
+                    )
+                )
+
+            def delete_collection(self, collection_name):
+                deleted.append(collection_name)
+
+            def close(self):
+                pass
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                return FakeOSSMemory()
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        stub_qdrant = types.ModuleType("qdrant_client")
+        stub_qdrant.QdrantClient = FakeQdrantClient  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setitem(sys.modules, "qdrant_client", stub_qdrant)
+
+        with pytest.raises(ValueError, match="existing Qdrant collection.*768.*2560"):
+            OSSBackend({
+                "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+                "embedder": {
+                    "provider": "openai",
+                    "config": {"model": "local-embedder", "embedding_dims": 2560},
+                },
+                "vector_store": {
+                    "provider": "qdrant",
+                    "config": {
+                        "url": "http://127.0.0.1:6333",
+                        "collection_name": "existing",
+                    },
+                },
+            })
+
+        assert deleted == []
+
+    def test_oss_disables_mem0_telemetry_before_import_and_construction(self, monkeypatch):
+        import os
+        import sys
+        import types
+
+        observed = []
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                observed.append(os.environ.get("MEM0_TELEMETRY"))
+                return FakeOSSMemory()
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setenv("MEM0_TELEMETRY", "True")
+
+        OSSBackend({
+            "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "openai",
+                "config": {"model": "text-embedding-3-small"},
+            },
+            "vector_store": {"provider": "qdrant", "config": {}},
+        })
+
+        assert observed == ["False"]
+
+    def test_qwen_factory_override_cannot_leak_into_concurrent_generic_init(self, monkeypatch):
+        import sys
+        import threading
+        import types
+
+        original_embedder = "mem0.embeddings.huggingface.HuggingFaceEmbedding"
+
+        class EmbedderFactory:
+            provider_to_class = {"huggingface": original_embedder}
+
+        qwen_entered = threading.Event()
+        generic_entered = threading.Event()
+        allow_qwen_finish = threading.Event()
+        generic_observed = []
+        errors = []
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                if config["embedder"]["provider"] == "huggingface":
+                    qwen_entered.set()
+                    allow_qwen_finish.wait(5)
+                else:
+                    generic_observed.append(
+                        EmbedderFactory.provider_to_class["huggingface"]
+                    )
+                    generic_entered.set()
+                return FakeOSSMemory()
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        stub_utils = types.ModuleType("mem0.utils")
+        stub_factory = types.ModuleType("mem0.utils.factory")
+        stub_factory.EmbedderFactory = EmbedderFactory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setitem(sys.modules, "mem0.utils", stub_utils)
+        monkeypatch.setitem(sys.modules, "mem0.utils.factory", stub_factory)
+
+        def construct(config):
+            try:
+                OSSBackend(config)
+            except Exception as exc:  # pragma: no cover - asserted below
+                errors.append(exc)
+
+        base = {
+            "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+            "vector_store": {"provider": "qdrant", "config": {}},
+        }
+        qwen_config = {
+            **base,
+            "embedder": {"provider": "qwen3_huggingface", "config": {}},
+        }
+        generic_config = {
+            **base,
+            "embedder": {"provider": "openai", "config": {}},
+        }
+
+        qwen_thread = threading.Thread(target=construct, args=(qwen_config,))
+        generic_thread = threading.Thread(target=construct, args=(generic_config,))
+        qwen_thread.start()
+        assert qwen_entered.wait(2)
+        generic_thread.start()
+        generic_entered.wait(1)
+        allow_qwen_finish.set()
+        qwen_thread.join(5)
+        generic_thread.join(5)
+
+        assert errors == []
+        assert generic_observed == [original_embedder]
+
+    def test_requested_local_hybrid_rejects_dense_only_mem0_store(self, monkeypatch, tmp_path):
+        import sys
+        import types
+        from types import SimpleNamespace
+
+        class DenseOnlyVectorStore:
+            _has_bm25_slot = False
+            collection_name = "dense_only"
+            client = SimpleNamespace()
+
+            def _get_bm25_encoder(self):
+                return None
+
+        class Memory:
+            @staticmethod
+            def from_config(config):
+                memory = FakeOSSMemory()
+                memory.vector_store = DenseOnlyVectorStore()
+                return memory
+
+        stub_mem0 = types.ModuleType("mem0")
+        stub_mem0.Memory = Memory  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mem0", stub_mem0)
+        monkeypatch.setattr(
+            "plugins.memory.mem0._local_hybrid.assert_local_hybrid_runtime_ready",
+            lambda config: None,
+        )
+
+        with pytest.raises(RuntimeError, match="BM25 sparse slot"):
+            OSSBackend({
+                "llm": {"provider": "ollama", "config": {"model": "local-llm"}},
+                "embedder": {
+                    "provider": "openai",
+                    "config": {"model": "text-embedding-3-small"},
+                },
+                "vector_store": {"provider": "qdrant", "config": {}},
+                "hybrid": {
+                    "provider": "fastembed",
+                    "model": "Qdrant/bm25",
+                    "cache_path": str(tmp_path),
+                    "local_files_only": True,
+                    "spacy_model": "en_core_web_sm",
+                },
+            })
+
 
 httpx = pytest.importorskip("httpx")
 
