@@ -457,7 +457,6 @@ def _matrix_token_bootstrap_fingerprint(
     device_id: str,
     access_token: str,
     refresh_token: str,
-    password: str,
 ) -> str:
     """Return a non-reversible identity for the static bootstrap authority."""
     raw = json.dumps(
@@ -467,7 +466,6 @@ def _matrix_token_bootstrap_fingerprint(
             "device_id": device_id,
             "access_token": access_token,
             "refresh_token": refresh_token,
-            "password": password,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1033,15 +1031,14 @@ class MatrixAdapter(BasePlatformAdapter):
 
         # Static config/.env/vault values bootstrap the first login. Thereafter
         # the profile-scoped runtime pair is authoritative until an operator
-        # changes any bootstrap credential, which changes this fingerprint and
-        # explicitly invalidates the saved pair.
+        # changes the account/device identity or a bootstrap token, which
+        # changes this fingerprint and explicitly invalidates the saved pair.
         self._bootstrap_fingerprint = _matrix_token_bootstrap_fingerprint(
             homeserver=self._homeserver,
             user_id=self._user_id,
             device_id=self._device_id,
             access_token=self._access_token,
             refresh_token=self._refresh_token,
-            password=self._password,
         )
         self._token_store = _MatrixTokenStore(
             get_hermes_home() / "platforms" / "matrix" / "session_tokens.json"
