@@ -706,6 +706,7 @@ class TestOSSBackend:
                     _has_bm25_slot=True,
                     _get_bm25_encoder=lambda: object(),
                 )
+                memory.entity_store = memory.vector_store
                 return memory
 
         stub_mem0 = types.ModuleType("mem0")

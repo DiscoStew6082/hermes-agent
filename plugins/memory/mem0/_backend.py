@@ -213,14 +213,19 @@ class OSSBackend(Mem0Backend):
                 raise
 
     def _assert_local_hybrid_enabled(self) -> None:
-        """Reject requested hybrid mode if Mem0 actually initialized dense-only."""
+        """Initialize both encoders while their profile's offline cache is bound.
 
-        vector_store = getattr(self._memory, "vector_store", None)
-        if vector_store is None or getattr(vector_store, "_has_bm25_slot", None) is not True:
-            raise RuntimeError("local Mem0 hybrid mode requires a Qdrant BM25 sparse slot")
-        get_encoder = getattr(vector_store, "_get_bm25_encoder", None)
-        if not callable(get_encoder) or get_encoder() is None:
-            raise RuntimeError("local Mem0 hybrid mode could not load its BM25 encoder")
+        Mem0 creates the entity store lazily during inferred adds/searches. Leaving
+        its encoder cold would use the ambient cache after construction restores
+        the environment and could silently omit BM25 vectors from entity rows.
+        """
+        for store_name in ("vector_store", "entity_store"):
+            vector_store = getattr(self._memory, store_name, None)
+            if vector_store is None or getattr(vector_store, "_has_bm25_slot", None) is not True:
+                raise RuntimeError(f"local Mem0 hybrid mode requires a Qdrant BM25 sparse slot in {store_name}")
+            get_encoder = getattr(vector_store, "_get_bm25_encoder", None)
+            if not callable(get_encoder) or get_encoder() is None:
+                raise RuntimeError(f"local Mem0 hybrid mode could not load its {store_name} BM25 encoder")
 
     @staticmethod
     def _validate_collection_dims(provider: str, vs_config: dict, expected_dims: int) -> None:
