@@ -220,3 +220,83 @@ def test_inferred_memory_keeps_entity_bm25_offline_after_construction(monkeypatc
         assert dict(os.environ) == environment
     finally:
         backend.close()
+
+
+@pytest.fixture
+def extraction_backend(monkeypatch, tmp_path):
+    """Real Mem0/Qdrant/SQLite with only external LLM and embeddings substituted."""
+    import openai
+    from mem0.memory import main as memory_main
+    from plugins.memory.mem0._backend import OSSBackend
+
+    import fastembed
+    import numpy as np
+
+    class SparseEmbeddings:
+        def __init__(self, **kwargs):
+            pass
+
+        def embed(self, texts):
+            return [SimpleNamespace(indices=np.array([1]), values=np.array([1.0])) for _ in texts]
+
+    monkeypatch.setattr(fastembed, "SparseTextEmbedding", SparseEmbeddings)
+    replies = []
+    requests = []
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **params):
+            requests.append(params)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply, tool_calls=None))])
+
+    class Embeddings:
+        def embed(self, text, memory_action):
+            return [1.0, 0.0, 0.0]
+
+        def embed_batch(self, texts, memory_action):
+            return [self.embed(text, memory_action) for text in texts]
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(memory_main.EmbedderFactory, "create", lambda *_a, **_kw: Embeddings())
+    monkeypatch.setattr(memory_main, "extract_entities_batch", lambda texts: [[] for _ in texts])
+    monkeypatch.setattr(memory_main, "capture_event", lambda *_a, **_kw: None)
+    backend = OSSBackend({
+        "llm": {"provider": "openai", "config": {"model": "test", "api_key": "test-only", "openai_base_url": "http://test.invalid/v1"}},
+        "embedder": {"provider": "ollama", "config": {"model": "test", "embedding_dims": 3}},
+        "vector_store": {"provider": "qdrant", "config": {"path": str(tmp_path / "qdrant"), "collection_name": "extraction"}},
+        "history_db_path": str(tmp_path / "history.sqlite"),
+    })
+    yield backend, replies, requests
+    backend.close()
+
+
+def test_inferred_add_retries_message_list_and_saves_only_extracted_fact(extraction_backend):
+    backend, replies, requests = extraction_backend
+    replies.extend(['[{"role":"user","content":"Alice likes tea."}]', '{"memory":[{"id":"0","text":"Alice likes tea."}]}'])
+    result = backend.add([{"role": "user", "content": "Alice likes tea."}], user_id="test-only", agent_id="hermes", infer=True)
+    assert [row["memory"] for row in result["results"]] == ["Alice likes tea."]
+    assert [row["memory"] for row in backend.search("tea", filters={"user_id": "test-only"})] == ["Alice likes tea."]
+    assert len(requests) == 2
+    assert requests[1]["response_format"]["type"] == "json_schema"
+
+
+@pytest.mark.parametrize("bad_response", ['[]', '{"memory":[{"role":"user","content":"not a fact"}]}', '{"memory":null}', RuntimeError("local endpoint unavailable")])
+def test_inferred_add_reports_invalid_extraction_and_next_turn_can_succeed(extraction_backend, bad_response):
+    backend, replies, requests = extraction_backend
+    replies.extend(['[]', bad_response])
+    with pytest.raises(ValueError, match="Mem0 extraction failed"):
+        backend.add([{"role": "user", "content": "Alice likes tea."}], user_id="test-only", agent_id="hermes", infer=True)
+    assert backend.search("tea", filters={"user_id": "test-only"}) == []
+    assert len(requests) == 2
+    # A valid empty result is not an error, and failures must not leak to the next turn.
+    replies.append('{"memory":[]}')
+    assert backend.add([{"role": "user", "content": "Hello."}], user_id="test-only", agent_id="hermes", infer=True) == {"results": []}
+    # Explicit memory writes do not need an extraction request.
+    result = backend.add([{"role": "user", "content": "Alice likes tea."}], user_id="test-only", agent_id="hermes", infer=False)
+    assert result["results"][0]["memory"] == "Alice likes tea."
+    assert len(requests) == 3

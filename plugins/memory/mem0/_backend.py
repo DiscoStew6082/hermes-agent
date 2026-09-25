@@ -307,6 +307,10 @@ class OSSBackend(Mem0Backend):
         return _unwrap_results(self._memory.search(query, filters=filters, top_k=top_k))
 
     def add(self, messages: list, *, user_id: str, agent_id: str, infer: bool = False, metadata: dict | None = None) -> dict:
+        if infer:
+            from ._extraction import extraction_scope
+            with extraction_scope():
+                return self._memory.add(messages, **_add_kwargs(user_id, agent_id, infer, metadata))
         return self._memory.add(messages, **_add_kwargs(user_id, agent_id, infer, metadata))
 
     def _update(self, memory_id: str, text: str) -> None:
