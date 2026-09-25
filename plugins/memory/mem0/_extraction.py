@@ -6,7 +6,7 @@ import json
 
 _failures: ContextVar[list[Exception] | None] = ContextVar("mem0_extraction_failures", default=None)
 
-_RETRY_FORMAT = {
+_EXTRACTION_FORMAT = {
     "type": "json_schema",
     "json_schema": {
         "name": "memory_extraction", "strict": True,
@@ -53,7 +53,7 @@ def generate_extraction(request, messages):
 
 def _generate_checked(request, messages):
     for attempt in range(2):
-        response = request(messages, response_format=_RETRY_FORMAT if attempt else None)
+        response = request(messages, response_format=_EXTRACTION_FORMAT)
         try:
             value = json.loads(response)
             if not isinstance(value, dict) or not isinstance(value.get("memory"), list):

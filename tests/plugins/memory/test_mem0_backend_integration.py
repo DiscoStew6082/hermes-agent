@@ -233,6 +233,8 @@ def extraction_backend(monkeypatch, tmp_path):
     import numpy as np
 
     class SparseEmbeddings:
+        list_supported_models = staticmethod(fastembed.SparseTextEmbedding.list_supported_models)
+
         def __init__(self, **kwargs):
             pass
 
@@ -282,7 +284,7 @@ def test_inferred_add_retries_message_list_and_saves_only_extracted_fact(extract
     assert [row["memory"] for row in result["results"]] == ["Alice likes tea."]
     assert [row["memory"] for row in backend.search("tea", filters={"user_id": "test-only"})] == ["Alice likes tea."]
     assert len(requests) == 2
-    assert requests[1]["response_format"]["type"] == "json_schema"
+    assert all(request["response_format"]["type"] == "json_schema" for request in requests)
 
 
 @pytest.mark.parametrize("bad_response", ['[]', '{"memory":[{"role":"user","content":"not a fact"}]}', '{"memory":null}', RuntimeError("local endpoint unavailable")])
