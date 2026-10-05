@@ -1,5 +1,7 @@
 """Tests for OSS provider definitions and validation."""
 
+import json
+
 import pytest
 
 from plugins.memory.mem0._oss_providers import (
@@ -49,6 +51,56 @@ class TestValidation:
         errors = validate_oss_config(cfg)
         assert errors == []
 
+    def test_local_qwen3_requires_an_existing_absolute_snapshot(self, tmp_path):
+        snapshot = (
+            tmp_path
+            / "models--Qwen--Qwen3-Embedding-4B"
+            / "snapshots"
+            / "5cf2132abc99cad020ac570b19d031efec650f2b"
+        )
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text(json.dumps({
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 2560,
+            "model_type": "qwen3",
+        }))
+        cfg = {
+            "llm": {"provider": "openai", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "qwen3_huggingface",
+                "config": {
+                    "model": str(snapshot),
+                    "embedding_dims": 2560,
+                    "model_kwargs": {"local_files_only": True},
+                },
+            },
+            "vector_store": {
+                "provider": "qdrant",
+                "config": {"url": "http://127.0.0.1:6333"},
+            },
+        }
+        assert validate_oss_config(cfg) == []
+
+        cfg["embedder"]["config"]["model"] = str(tmp_path)
+        errors = validate_oss_config(cfg)
+        assert any("locked Qwen3-Embedding-4B snapshot" in error for error in errors)
+
+    def test_local_qwen3_rejects_remote_capable_model_kwargs(self, tmp_path):
+        cfg = {
+            "llm": {"provider": "openai", "config": {"model": "local-llm"}},
+            "embedder": {
+                "provider": "qwen3_huggingface",
+                "config": {
+                    "model": str(tmp_path),
+                    "embedding_dims": 2560,
+                    "model_kwargs": {},
+                },
+            },
+            "vector_store": {"provider": "qdrant", "config": {}},
+        }
+        errors = validate_oss_config(cfg)
+        assert any("local_files_only" in error for error in errors)
+
     def test_unknown_llm_provider(self):
         cfg = {
             "llm": {"provider": "gemini", "config": {}},
@@ -75,4 +127,3 @@ class TestValidation:
         }
         errors = validate_oss_config(cfg)
         assert any("user" in e.lower() for e in errors)
-

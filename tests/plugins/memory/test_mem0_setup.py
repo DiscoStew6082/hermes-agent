@@ -107,6 +107,23 @@ class TestBuildOSSConfig:
         dims = oss["embedder"]["config"].get("embedding_dims")
         assert dims == 1536
 
+    def test_local_qwen3_config_forces_offline_model_loading(self, tmp_path):
+        flags = parse_flags([
+            "--mode", "oss",
+            "--oss-embedder", "qwen3_huggingface",
+            "--oss-embedder-model", str(tmp_path),
+        ])
+        oss, env_writes = build_oss_config(flags)
+        assert oss["embedder"] == {
+            "provider": "qwen3_huggingface",
+            "config": {
+                "model": str(tmp_path),
+                "embedding_dims": 2560,
+                "model_kwargs": {"local_files_only": True},
+            },
+        }
+        assert env_writes == {}
+
     def test_custom_qdrant_path(self):
         flags = parse_flags([
             "--mode", "oss", "--oss-llm-key", "sk-oai",

@@ -56,11 +56,20 @@ class DirectOpenAILLM(OpenAILLM):
             params["response_format"] = response_format
         if tools:
             params["tools"], params["tool_choice"] = tools, tool_choice
-        response = self.client.chat.completions.create(**params)
-        parsed_response = self._parse_response(response, tools)
-        if self.config.response_callback:
-            try:
-                self.config.response_callback(self, response, params)
-            except Exception:
-                logging.error("Error running Mem0 OpenAI response callback")
-        return parsed_response
+        def request(request_messages, response_format=None):
+            request_params = {**params, "messages": request_messages}
+            if response_format is not None:
+                request_params["response_format"] = response_format
+            response = self.client.chat.completions.create(**request_params)
+            parsed_response = self._parse_response(response, tools)
+            if self.config.response_callback:
+                try:
+                    self.config.response_callback(self, response, request_params)
+                except Exception:
+                    logging.error("Error running Mem0 OpenAI response callback")
+            return parsed_response
+
+        if response_format == {"type": "json_object"} and not tools:
+            from ._extraction import generate_extraction
+            return generate_extraction(request, messages)
+        return request(messages)
