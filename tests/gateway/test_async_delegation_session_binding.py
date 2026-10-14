@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from tests.gateway.completion_probe_cleanup import private_db_probe_cleanup
+from tests.gateway.completion_probe_cleanup import private_db_probe_cleanup as private_db_probe_cleanup
 
 import tools.async_delegation as ad
 

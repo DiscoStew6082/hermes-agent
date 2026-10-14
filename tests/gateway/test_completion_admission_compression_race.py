@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import pytest
 
-from tests.gateway.completion_probe_cleanup import private_db_probe_cleanup
+from tests.gateway.completion_probe_cleanup import private_db_probe_cleanup as private_db_probe_cleanup
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter

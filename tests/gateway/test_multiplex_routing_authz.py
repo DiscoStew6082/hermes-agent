@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.gateway.completion_probe_cleanup import private_db_probe_cleanup as private_db_probe_cleanup
+
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.pairing import PairingStore
 from gateway.platforms.base import BasePlatformAdapter
