@@ -292,10 +292,14 @@ class SessionManager:
         session_ids = {state.session_id}
         if isinstance(head, str) and head:
             session_ids.add(head)
+        # Compaction may archive the admitted input or rotate it into an ancestor.
+        # These rows are receipts only: never restore them into the model context.
         return any(
             message.get("role") == "user" and message.get("content") == text
             for session_id in session_ids
-            for message in db.get_messages_as_conversation(session_id, repair_alternation=False)
+            for message in db.get_messages_as_conversation(
+                session_id, include_ancestors=True, include_inactive=True, repair_alternation=False,
+            )
         )
 
     def end_all_sessions(self, end_reason: str = "acp_disconnect") -> int:

@@ -37,10 +37,19 @@ def ledger(delegation_id):
 class Editor:
     def __init__(self):
         self.messages = []
+        self.archive_db = None
 
     async def session_update(self, session_id, update):
         content = getattr(update, "content", None)
         if content is not None and getattr(update, "session_update", "") == "agent_message_chunk":
+            if self.archive_db is not None and content.text == "ACP RESULT: " + MARKER:
+                # Real storage compaction and a transport fault, after prompt persistence
+                # but before its editor update/ledger settlement can be accepted.
+                self.archive_db.archive_and_compact(session_id, [
+                    {"role": "assistant", "content": "ACP RESULT: " + MARKER},
+                ])
+                self.archive_db = None
+                raise ConnectionError("editor disconnected after the result was persisted")
             self.messages.append((session_id, content.text))
 
     async def request_permission(self, **kwargs):
@@ -101,7 +110,9 @@ class OfflineParent:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["idle", "foreground-and-compression", "model-failure-budget"])
+@pytest.mark.parametrize("mode", [
+    "idle", "foreground-and-compression", "model-failure-budget", "archived-receipt-after-editor-loss",
+])
 async def test_detached_result_reaches_only_its_acp_conversation(mode, tmp_path):
     delegation._reset_for_tests()
     process_registry.completion_queue.queue.clear()
@@ -109,6 +120,8 @@ async def test_detached_result_reaches_only_its_acp_conversation(mode, tmp_path)
     during_foreground = mode == "foreground-and-compression"
     parent.fail_notifications = mode == "model-failure-budget"
     db = SessionDB(db_path=get_hermes_home() / "state.db")
+    if mode == "archived-receipt-after-editor-loss":
+        editor.archive_db = db
     server = HermesACPAgent(SessionManager(agent_factory=lambda: parent, db=db))
     server.on_connect(editor)
     foreground = None
@@ -149,6 +162,10 @@ async def test_detached_result_reaches_only_its_acp_conversation(mode, tmp_path)
             assert MARKER in ledger(own_id)[3], "the failed result remains queryable"
             return
         await eventually(lambda: ledger(own_id)[1] == "delivered")
+        if mode == "archived-receipt-after-editor-loss":
+            persisted = db.get_messages_as_conversation(sid, include_inactive=True)
+            assert sum(m["role"] == "user" and MARKER in str(m.get("content")) for m in persisted) == 1
+            await server.load_session(cwd=str(tmp_path), session_id=sid)
         assert [(owner, text) for owner, text in editor.messages if "ACP RESULT:" in text] == [
             (sid, "ACP RESULT: " + MARKER),
         ]
