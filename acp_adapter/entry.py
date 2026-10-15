@@ -160,6 +160,15 @@ def _warm_memory_provider_import(logger: logging.Logger) -> None:
         logger.debug("memory provider not warmed (none configured or import failed; agent init reports that)")
 
 
+async def _serve(agent) -> None:
+    import acp
+
+    try:
+        await acp.run_agent(agent, use_unstable_protocol=True)
+    finally:
+        await agent.aclose()
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point: load env, configure logging, run the ACP agent."""
     args = _parse_args(argv)
@@ -189,7 +198,6 @@ def main(argv: list[str] | None = None) -> None:
 
     install_truststore()
 
-    import acp
     from .server import HermesACPAgent
 
     # Windows: import the configured memory provider (and numpy) on the main thread before
@@ -217,7 +225,7 @@ def main(argv: list[str] | None = None) -> None:
 
     agent = HermesACPAgent()
     try:
-        asyncio.run(acp.run_agent(agent, use_unstable_protocol=True))
+        asyncio.run(_serve(agent))
     except KeyboardInterrupt:
         logger.info("Shutting down (KeyboardInterrupt)")
     except Exception:

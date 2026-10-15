@@ -39,7 +39,7 @@ async def test_initialize_advertises_base_version(monkeypatch):
         lambda: SimpleNamespace(base_version="1.2.3", derived_version="1.2.3+4.gabcdef0"),
     )
 
-    response = await object.__new__(HermesACPAgent).initialize()
+    response = await HermesACPAgent().initialize()
 
     assert response.agent_info is not None
     assert response.agent_info.version == "1.2.3"

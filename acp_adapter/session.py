@@ -273,6 +273,31 @@ class SessionManager:
         if state is not None:
             self._persist(state)
 
+    def loaded_sessions(self) -> tuple[SessionState, ...]:
+        """Snapshot only this ACP owner's attached sessions; never restore a foreign ID."""
+        with self._lock:
+            return tuple(self._sessions.values())
+
+    def has_persisted_user_message(self, state: SessionState, text: str) -> bool:
+        """A detached result is accepted only after the conversation durably records it.
+
+        A real agent writes its physical compression head; non-owning agents use the
+        stable ACP row through save_session. Neither a RAM queue nor an editor ACK
+        alone is a durable admission receipt.
+        """
+        db = self._get_db()
+        if db is None:
+            raise RuntimeError("ACP conversation storage unavailable")
+        head = getattr(state.agent, "session_id", None)
+        session_ids = {state.session_id}
+        if isinstance(head, str) and head:
+            session_ids.add(head)
+        return any(
+            message.get("role") == "user" and message.get("content") == text
+            for session_id in session_ids
+            for message in db.get_messages_as_conversation(session_id, repair_alternation=False)
+        )
+
     def end_all_sessions(self, end_reason: str = "acp_disconnect") -> int:
         """Stamp ``ended_at`` on every live session (#118216).
 

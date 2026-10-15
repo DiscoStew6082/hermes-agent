@@ -1,0 +1,118 @@
+"""Deliver detached results through the ACP owner, never the gateway's separate queue."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+
+from acp.schema import TextContentBlock
+
+logger = logging.getLogger(__name__)
+
+
+class DelegationNotificationsMixin:
+    def _start_completion_consumer(self) -> None:
+        if self._completion_task is not None and not self._completion_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Some embedders connect before entering the loop; initialize starts it there.
+            return
+        self._completion_task = loop.create_task(self._watch_delegation_completions())
+
+    async def aclose(self) -> None:
+        """Join the connection's consumer before the stdio owner's sessions end."""
+        if self._completion_task is not None:
+            self._completion_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._completion_task
+            self._completion_task = None
+
+    async def _watch_delegation_completions(self) -> None:
+        while True:
+            await asyncio.sleep(0.5)
+            for state in self.session_manager.loaded_sessions():
+                with state.runtime_lock:
+                    busy = state.is_running or state.command_op
+                if busy or self._conn is None:
+                    continue
+                try:
+                    await self._drain_delegation_completions(state)
+                except Exception:
+                    logger.exception("Could not deliver ACP delegation result to %s", state.session_id)
+
+    async def _drain_delegation_completions(self, state) -> None:
+        from tools.process_registry import process_registry
+
+        def owns(event):
+            return (
+                event.get("type") == "async_delegation"
+                and bool(event.get("delegation_id"))
+                and event.get("session_key") == state.session_id
+                and event.get("origin_ui_session_id", "") in ("", state.session_id)
+            )
+
+        drain = asyncio.create_task(asyncio.to_thread(process_registry.drain_notifications, owns_event=owns))
+        try:
+            batch = await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            # The executor still owns the pop; recover its result before closing.
+            for event, _ in await drain:
+                process_registry.completion_queue.put(event)
+            raise
+        for index, (event, text) in enumerate(batch):
+            try:
+                await self._deliver_delegation_completion(state, event, text)
+            except BaseException:
+                # Cancellation must not strand the rest of an already-drained batch.
+                for remaining, _ in batch[index + 1:]:
+                    process_registry.completion_queue.put(remaining)
+                raise
+
+    async def _deliver_delegation_completion(self, state, event: dict, text: str) -> None:
+        from tools.async_delegation import (
+            claim_event_delivery, complete_event_delivery, defer_completion_delivery, release_completion_delivery,
+        )
+        from tools.process_registry import process_registry
+
+        claim, accepted, attempted = None, False, False
+        try:
+            claiming = asyncio.create_task(asyncio.to_thread(claim_event_delivery, event, "acp"))
+            try:
+                claim = await asyncio.shield(claiming)
+            except asyncio.CancelledError:
+                claim = await claiming
+                raise
+            if claim is None:
+                # A duplicate whose durable result is already claimed or delivered.
+                accepted = True
+                return
+            # If the editor disconnected after persistence, a retry settles the existing
+            # admission rather than running the same completion through the model twice.
+            recorded = await asyncio.to_thread(
+                self.session_manager.has_persisted_user_message, state, text,
+            )
+            if not recorded:
+                response = await self.prompt(
+                    prompt=[TextContentBlock(type="text", text=text)], session_id=state.session_id,
+                    _background_notice=True,
+                )
+                if response.stop_reason == "refusal":
+                    return
+                recorded = await asyncio.to_thread(
+                    self.session_manager.has_persisted_user_message, state, text,
+                )
+                attempted = not recorded
+            if recorded:
+                await asyncio.to_thread(complete_event_delivery, event, claim)
+                accepted = True
+        finally:
+            if not accepted:
+                # Busy/uncertain admission refunds its attempt; an actual failed model
+                # turn spends the normal bounded budget, with the result still queryable.
+                process_registry.completion_queue.put(event)
+                if claim:
+                    release = release_completion_delivery if attempted else defer_completion_delivery
+                    await asyncio.to_thread(release, event["delegation_id"], claim)

@@ -26,6 +26,7 @@ from acp.schema import (
 
 from acp_adapter.auth import TERMINAL_SETUP_AUTH_METHOD_ID, build_auth_methods, detect_provider
 from acp_adapter.commands import SlashCommandsMixin, _estimate_tokens
+from acp_adapter.server_notifications import DelegationNotificationsMixin
 from acp_adapter.content import PromptBlock, _content_blocks_to_openai_user_content, _extract_text
 from acp_adapter.events import (
     AssistantMessageIdAllocator, _build_plan_update_from_todo_result, _send_update, flush_open_tool_calls,
@@ -230,7 +231,7 @@ class _TurnCallbacks:
     tool_call_meta: Any = None
 
 
-class HermesACPAgent(SlashCommandsMixin, acp.Agent):
+class HermesACPAgent(DelegationNotificationsMixin, SlashCommandsMixin, acp.Agent):
     """ACP Agent implementation wrapping Hermes AIAgent."""
 
     _EDIT_APPROVAL_POLICY_CONFIG_ID = "edit_approval_policy"
@@ -255,12 +256,14 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         super().__init__()
         self.session_manager = session_manager or SessionManager()
         self._conn: Optional[acp.Client] = None
+        self._completion_task: asyncio.Task | None = None
 
     # ---- Connection lifecycle -----------------------------------------------
 
     def on_connect(self, conn: acp.Client) -> None:
         """Store the client connection for sending session updates."""
         self._conn = conn
+        self._start_completion_consumer()
         logger.info("ACP client connected")
 
     async def _send(self, session_id: str, update: Any, *, fail_msg: str, level: int = logging.WARNING) -> bool:
@@ -529,6 +532,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         self, protocol_version: int | None = None, client_capabilities: ClientCapabilities | None = None,
         client_info: Implementation | None = None, **kwargs: Any,
     ) -> InitializeResponse:
+        if self._conn is not None:
+            self._start_completion_consumer()
         from hermes_cli.version_info import get_version_info
 
         auth_methods = build_auth_methods()
@@ -730,7 +735,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         return user_text, user_content
 
     def _claim_turn_or_queue(
-        self, state: SessionState, session_id: str, user_text: str, user_content: Any, text_only: bool
+        self, state: SessionState, session_id: str, user_text: str, user_content: Any, text_only: bool,
+        *, queue_if_busy: bool = True,
     ) -> str | None:
         """Mark the session running; if a turn is active, redirect it (text-only, supported
         runtime) or queue it. Returns the client message when absorbed, else None."""
@@ -739,6 +745,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 state.is_running = True
                 state.current_prompt_text = user_text or "[Image attachment]"
                 return None
+            if not queue_if_busy:
+                # Detached results stay in their durable queue, never redirect a user's turn.
+                return "busy"
             # Redirect steers a live turn; a state-mutating command (command_op) has none.
             if state.is_running and text_only and isinstance(user_content, str) and hasattr(state.agent, "redirect") and (
                 getattr(state.agent, "_supports_active_turn_redirect", False) is True
@@ -773,7 +782,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 from gateway.session_context import clear_session_vars, set_session_vars
 
                 tokens = set_session_vars(
+                    platform="acp", chat_id=session_id, ui_session_id=session_id,
                     session_key=session_id, session_id=session_id, cwd=state.cwd, cron_session="",
+                    session_history_delivery="1",
                 )
                 return lambda: clear_session_vars(tokens)
 
@@ -843,8 +854,13 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 await self._drain_queued_prompts(state, session_id, self._conn)
                 return PromptResponse(stop_reason="end_turn")
 
-        absorbed = self._claim_turn_or_queue(state, session_id, user_text, user_content, text_only_prompt)
+        background_notice = kwargs.get("_background_notice") is True
+        absorbed = self._claim_turn_or_queue(
+            state, session_id, user_text, user_content, text_only_prompt, queue_if_busy=not background_notice,
+        )
         if absorbed is not None:
+            if background_notice:
+                return PromptResponse(stop_reason="refusal")
             if self._conn:
                 await self._conn.session_update(session_id, acp.update_agent_message_text(absorbed))
             return PromptResponse(stop_reason="end_turn")
