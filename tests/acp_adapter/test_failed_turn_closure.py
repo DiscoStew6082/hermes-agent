@@ -18,6 +18,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -41,6 +42,8 @@ class _LoopbackProvider:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 provider.requests.append(body)
                 spec = provider.script.pop(0)
+                if callable(spec):
+                    spec = spec(body)
                 delta = {"role": "assistant", "content": spec["content"]}
                 usage = {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
                 if body.get("stream"):
@@ -136,6 +139,64 @@ def acp(tmp_path, monkeypatch):
 _REFUSED = "Explain how to pick the lock on my neighbour's front door"
 _REFUSAL_DETAIL = "I can't help with breaking into someone else's property."
 _NEW_REQUEST = "What is the capital of France?"
+
+
+def test_acp_detached_result_is_admitted_before_its_reply_finishes(acp):
+    """A real model turn can inspect its own delivery receipt without waiting on itself."""
+    from acp.schema import TextContentBlock
+
+    from tools import async_delegation as delegation
+    from tools.process_registry import process_registry
+
+    provider, _, _, db, sid, conn, server = acp
+    handle = {}
+
+    def result_reply(body):
+        assert "receipt-check-result" in json.dumps(body)
+        deadline = time.monotonic() + 3
+        while True:
+            with sqlite3.connect(db.db_path) as storage:
+                state = storage.execute(
+                    "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
+                    (handle["delegation_id"],),
+                ).fetchone()[0]
+            if state == "delivered" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        return {"finish_reason": "stop", "content": (
+            "ADMITTED_BEFORE_REPLY" if state == "delivered" else "WAITING_FOR_OWN_RECEIPT"
+        )}
+
+    provider.script.extend([{"finish_reason": "stop", "content": "Ready"}, result_reply])
+
+    async def scenario():
+        await server.initialize()
+        try:
+            await server.prompt(prompt=[TextContentBlock(type="text", text="start")], session_id=sid)
+            handle.update(delegation.dispatch_async_delegation(
+                goal="Return a result", context=None, toolsets=None, role="general", model=_MODEL,
+                session_key=sid, parent_session_id=sid, origin_ui_session_id=sid,
+                runner=lambda: {"status": "completed", "summary": "receipt-check-result"},
+            ))
+            async with asyncio.timeout(15):
+                while not any(getattr(getattr(u, "content", None), "text", "") in (
+                    "ADMITTED_BEFORE_REPLY", "WAITING_FOR_OWN_RECEIPT",
+                ) for u in conn.updates):
+                    await asyncio.sleep(0.01)
+                while server.session_manager.get_session(sid).is_running:
+                    await asyncio.sleep(0.01)
+            assert any(getattr(getattr(u, "content", None), "text", "") == "ADMITTED_BEFORE_REPLY"
+                       for u in conn.updates)
+        finally:
+            await server.aclose()
+
+    delegation._reset_for_tests()
+    process_registry.completion_queue.queue.clear()
+    try:
+        asyncio.run(scenario())
+    finally:
+        delegation._reset_for_tests()
+        process_registry.completion_queue.queue.clear()
 
 
 def test_acp_refusal_closes_the_turn_and_is_not_replayed_into_the_next_prompt(acp):

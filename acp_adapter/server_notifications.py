@@ -78,6 +78,7 @@ class DelegationNotificationsMixin:
         from tools.process_registry import process_registry
 
         claim, accepted, attempted = None, False, False
+        prompt_task = None
         try:
             claiming = asyncio.create_task(asyncio.to_thread(claim_event_delivery, event, "acp"))
             try:
@@ -95,20 +96,24 @@ class DelegationNotificationsMixin:
                 self.session_manager.has_persisted_user_message, state, text,
             )
             if not recorded:
-                response = await self.prompt(
+                prompt_task = asyncio.create_task(self.prompt(
                     prompt=[TextContentBlock(type="text", text=text)], session_id=state.session_id,
                     _background_notice=True,
-                )
-                if response.stop_reason == "refusal":
-                    return
-                recorded = await asyncio.to_thread(
-                    self.session_manager.has_persisted_user_message, state, text,
-                )
-                attempted = not recorded
+                ))
+                recorded = await self._wait_for_completion_admission(state, text, prompt_task)
             if recorded:
+                # The result-handling turn can inspect its own receipt. Waiting until
+                # its reply finishes makes that turn wait on its own acknowledgement.
                 await asyncio.to_thread(complete_event_delivery, event, claim)
                 accepted = True
+            if prompt_task is not None:
+                response = await prompt_task
+                attempted = not recorded and response.stop_reason != "refusal"
         finally:
+            if prompt_task is not None:
+                if not prompt_task.done():
+                    prompt_task.cancel()
+                await asyncio.gather(prompt_task, return_exceptions=True)
             if not accepted:
                 # Busy/uncertain admission refunds its attempt; an actual failed model
                 # turn spends the normal bounded budget, with the result still queryable.
@@ -116,3 +121,10 @@ class DelegationNotificationsMixin:
                 if claim:
                     release = release_completion_delivery if attempted else defer_completion_delivery
                     await asyncio.to_thread(release, event["delegation_id"], claim)
+
+    async def _wait_for_completion_admission(self, state, text: str, prompt_task: asyncio.Task) -> bool:
+        while not prompt_task.done():
+            if await asyncio.to_thread(self.session_manager.has_persisted_user_message, state, text):
+                return True
+            await asyncio.wait({prompt_task}, timeout=0.1)
+        return await asyncio.to_thread(self.session_manager.has_persisted_user_message, state, text)
