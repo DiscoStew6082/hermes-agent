@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from tools.registry import tool_error
+from tools.tool_order import order_tool_definitions
 from tools.tool_search_catalog import (
     BRIDGE_TOOL_NAMES, CHARS_PER_TOKEN, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
     CatalogEntry, _fn, _listing_group_label, _registry_entry, _registry_toolset,
@@ -350,11 +351,13 @@ class AssemblyResult:
 
 def assemble_tool_defs(tool_defs: List[Dict[str, Any]], *, context_length: Optional[int] = None,
                        config: Optional[ToolSearchConfig] = None) -> AssemblyResult:
-    """Tool-defs the model should see: passthrough when inactive, else deferrable tools
-    replaced by the three bridge tools. Idempotent — existing bridge tools are stripped first."""
+    """Fresh model-visible order: stable eager prefix, deterministic extension suffix.
+    When active, replace deferrable tools with three trailing bridges. Idempotent —
+    existing bridge tools are stripped first. Session pins supersede fresh order."""
     config = config or load_config()
-    incoming = [td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
-                if name not in BRIDGE_TOOL_NAMES]
+    incoming = order_tool_definitions([
+        td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
+        if name not in BRIDGE_TOOL_NAMES])
     visible, deferrable = classify_tools(incoming, config.effective_defer_tools)
     connections_granted = connections_in_scope(incoming)
     if not deferrable:

@@ -137,6 +137,46 @@ _HERMES_CORE_TOOLS = [
 },
 ```
 
+## Stable request ordering
+
+Fresh tool arrays use `tools/tool_order.py`'s frozen eager working-set order,
+not a global alphabetic sort. Available names in `EAGER_TOOL_ORDER` come first;
+unlisted names form a deterministic, name-sorted extension suffix. Progressive
+disclosure classifies without changing that order and appends its three bridges.
+The same fresh-build rule applies when disclosure is off or bypassed. This changes
+neither availability/deferral decisions nor schema content.
+
+The initial ledger preserves the 22-tool October 2026 working-set order. Treat it
+as prefix compatibility data: never insert, rename, remove or re-sort its entries;
+append any future anchors at the end, keeping removed entries as tombstones.
+A newly registered early-alphabetic tool stays behind the anchored eager schemas,
+including after a process restart. No on-disk global order state is needed.
+
+**Limits and migration:** this guarantees the anchored eager prefix, not every byte
+of the extension suffix. Adding another unlisted name can insert within that suffix;
+bridge descriptions/catalogs can also change. Missing/removed/deferred anchors or
+edits to an existing schema still break the prefix at the affected position.
+Re-enabling a missing anchor restores its old slot, not an append-only slot.
+The first build on a different tool surface may therefore incur a one-time cache
+miss and change tool salience; the retained 22-tool surface keeps its old order.
+There is no universal 8192-token guarantee for smaller/different working sets.
+
+Existing session pins remain authoritative: do not run this fresh-build ordering
+on restored or live pinned arrays. `restore_agent_tool_prefix` restores persisted
+order across restarts and appends additions; `refresh_agent_mcp_tools` with
+`preserve_prefix=True` preserves the live order and bridge bytes. Code-version
+changes refresh pinned schema content, not pinned positions. Explicit capability
+refresh/compaction may rebuild the surface as before. Request assembly and the
+chat-completions transport preserve the resulting array order.
+
+Tests: `tests/test_tool_ordering.py` exercises the actual fresh builder through
+chat-completions payload construction (including disclosure bypasses);
+`tests/tools/test_stable_tool_order.py` covers eager-prefix additions and
+inventory-order-independent rebuilds; `tests/tools/test_refresh_agent_mcp_tools.py`
+owns live/discovered additions and session-pin restore behavior. GLM cache keys
+must be computed from the server's native conversion/template/eligible token IDs,
+not from a digest of the raw Hermes array or static-generation rendering alone.
+
 ## ~~Step 3: Add Discovery Import~~ (No longer needed)
 
 Tool modules with a top-level `registry.register()` call are auto-discovered by `discover_builtin_tools()` in `tools/registry.py`. No manual import list to maintain — just create your file in `tools/` and it's picked up at startup.

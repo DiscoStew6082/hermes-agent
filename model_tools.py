@@ -512,6 +512,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[List[str]] = None, disa
     from tools.kanban_toolset_context import scoped_kanban_toolset_selection
     with scoped_kanban_toolset_selection(enabled_toolsets):
         filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
+    # Fresh builds use the frozen eager prefix even when disclosure is disabled or
+    # skipped. Persisted session pins / live refreshes own their existing order.
+    from tools.tool_order import order_tool_definitions
+    filtered_tools = order_tool_definitions(filtered_tools)
     global _last_resolved_tool_names
     _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
 
