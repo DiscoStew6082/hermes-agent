@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -48,7 +49,9 @@ def test_phone_handoff_keeps_request_and_uses_native_delivery(team, monkeypatch)
         author = json.loads(command[command.index('--author') + 1])
         assert author == {'id':'bot:default', 'name':'hermes', 'is_bot':True}
         assert command[command.index('--profile-home') + 1] == str(target)
-        assert command[command.index('-p') + 1] == 'researcher'
+        assert command[0] == sys.executable
+        # Local delivery belongs only to the profile authority, never a CLI fallback.
+        assert command[-2:] == ['--profile-home', str(target)]
         assert env['OPENAI_API_KEY'] == 'target-only'
         assert env.get('HERMES_SESSION_ID') != 'caller-session'
         temporary = Path(command[command.index('query-file') + 1])

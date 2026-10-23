@@ -3,10 +3,11 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 from hermes_constants import get_default_hermes_root, get_hermes_home
-from tools.bot_relay import BOT_CHAT_TURN_ARGS, delivery_env
+from tools.bot_relay import delivery_env
 
 
 def main(argv=None):
@@ -52,10 +53,9 @@ def main(argv=None):
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.md', dir=cache, delete=False) as f:
         f.write(content)
         temporary_request = f.name
-    command = [str(repo / 'venv/bin/python'), str(repo / 'tools/bot_mode_dm.py'),
+    command = [sys.executable, str(repo / 'tools/bot_mode_dm.py'),
         '--run-delivery', '--author', json.dumps(author), 'query-file', temporary_request,
-        '--profile-home', str(target), str(repo / 'venv/bin/hermes'), '-p', args.target,
-        *BOT_CHAT_TURN_ARGS]
+        '--profile-home', str(target)]
     # The native runner owns admission, target environment, locking and request cleanup.
     # Leave ambiguous delivery evidence in its care instead of deleting it on timeout.
     return subprocess.run(command, env=delivery_env(author, target), check=False).returncode
