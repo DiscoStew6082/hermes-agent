@@ -610,7 +610,17 @@ default-groups = []
 # 3.11 is an install bridge for pre-PM updaters, never a runtime, so the lock
 # covers 3.14 only. Without this the lock must resolve every supported version,
 # where extras that only ever coexist on 3.14 (kittentts vs neutts) conflict.
-environments = ["python_version >= '3.14'"]
+environments = [
+  # Explicit OS partitions: workspace members (matrix-managed) declare
+  # Linux-only vs darwin-arm64 variants of the same package (asyncpg,
+  # mautrix, aiohttp-socks). uv's universal resolver needs a per-OS fork
+  # to select both; a single coarse python-only partition rejects them
+  # as incompatible (#20261023 security-update resolver diagnosis).
+  # Android is excluded: mem0-managed's torch/fastembed deps have no
+  # android wheels, and android payloads are built upstream, not here.
+  "python_version >= '3.14' and sys_platform == 'linux'",
+  "python_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'android'",
+]
 override-dependencies = [
   # discord.py's latest published version, 2.7.1, pins pynacl at <1.6. however, pynacl 1.5.0 has known vulnerabilities.
   # discord.py has updated pynacl to 1.6 on `main`, but has not yet published a patch release.
