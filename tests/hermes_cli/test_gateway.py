@@ -1058,17 +1058,22 @@ def test_find_windows_gateway_services_ignores_task_scheduler_ancestor(monkeypat
 
 
 def test_find_profile_gateway_processes_strict_propagates_profile_listing_failure(
-    monkeypatch,
+    tmp_path, monkeypatch,
 ):
-    import hermes_cli.profiles as profiles_mod
+    from pathlib import Path
 
-    monkeypatch.setattr(
-        profiles_mod,
-        "list_profiles",
-        lambda: (_ for _ in ()).throw(RuntimeError("profile listing failed")),
-    )
+    root = tmp_path / "profiles"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    real_iterdir = Path.iterdir
 
-    with pytest.raises(RuntimeError, match="profile listing failed"):
+    def denied_iterdir(path):
+        if path == root:
+            raise PermissionError("profile listing failed")
+        return real_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", denied_iterdir)
+    with pytest.raises(PermissionError, match="profile listing failed"):
         gateway.find_profile_gateway_processes(strict=True)
 
 from pathlib import Path

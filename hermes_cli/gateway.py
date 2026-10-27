@@ -777,36 +777,36 @@ def find_profile_gateway_processes(exclude_pids: set | None = None, *, strict: b
     processes: list[ProfileGatewayProcess] = []
     try:
         from gateway.status import get_running_pid, get_running_pid_identity_strict
-        from hermes_cli.profiles import list_profiles
+        from hermes_cli.profiles import profiles_to_serve
     except Exception:
         if strict:
             raise
         return processes
-
     seen: set[int] = set()
     try:
-        profiles = list_profiles()
+        # Process identity needs homes, not display aliases that scan unrelated PATH files.
+        profiles = profiles_to_serve(True, include_standalone=True, include_parked=True)
     except Exception:
         if strict:
             raise
         return processes
-    for profile in profiles:
+    for name, path in profiles:
         try:
             if strict:
-                identity = get_running_pid_identity_strict(profile.path / "gateway.pid")
+                identity = get_running_pid_identity_strict(path / "gateway.pid")
                 pid = identity[0] if identity else None
                 create_time = identity[1] if identity else 0.0
             else:
-                pid = get_running_pid(profile.path / "gateway.pid", cleanup_stale=False)
+                pid = get_running_pid(path / "gateway.pid", cleanup_stale=False)
                 create_time = 0.0
         except Exception as exc:
             if strict:
-                raise RuntimeError(f"Could not inspect gateway PID for profile {profile.name}") from exc
+                raise RuntimeError(f"Could not inspect gateway PID for profile {name}") from exc
             continue
         if pid is None or pid <= 0 or pid in _exclude or pid in seen:
             continue
         seen.add(pid)
-        processes.append(ProfileGatewayProcess(profile=profile.name, path=profile.path, pid=pid, create_time=create_time))
+        processes.append(ProfileGatewayProcess(profile=name, path=path, pid=pid, create_time=create_time))
     return processes
 
 
@@ -2884,14 +2884,14 @@ def launchd_gateway_labels_for_install() -> list[str]:
     the profile layout, NOT by globbing ``~/Library/LaunchAgents``, so a sandboxed HERMES_HOME never
     restarts another install's fleet. Names that can't map to a suffix are skipped."""
     import re as _re
-    from hermes_cli.profiles import list_profiles
+    from hermes_cli.profiles import profiles_to_serve
     root_label: list[str] = []
     profile_labels: list[str] = []
-    for profile in list_profiles():
-        if profile.is_default:
+    for name, _path in profiles_to_serve(True, include_standalone=True, include_parked=True):
+        if name == "default":
             root_label.append("ai.hermes.gateway")
-        elif _re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", profile.name):
-            profile_labels.append(f"ai.hermes.gateway-{profile.name}")
+        elif _re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", name):
+            profile_labels.append(f"ai.hermes.gateway-{name}")
     return root_label + sorted(profile_labels)
 
 
