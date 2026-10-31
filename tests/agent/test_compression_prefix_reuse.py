@@ -28,9 +28,9 @@ TOOLS = [
 ]
 
 
-def history(include_tools=False):
+def history(include_tools=False, *, turn_count=16):
     rows = [{"role": "system", "content": "You are a helpful technical assistant. Follow applicable user instructions."}]
-    for i in range(16):
+    for i in range(turn_count):
         rows.extend([
             {"role": "user", "content": f"Discuss public documentation chapter {i}. " + "Explain the published interface and its examples. " * 25},
             {"role": "assistant", "content": f"Chapter {i} describes a documented public interface. " + "The example uses a named parameter and returns a public record. " * 25},
@@ -101,12 +101,14 @@ def parent_request(c, rows, *, cache_read=8000, streaming=False, body_override=N
     return received[0]
 
 
-def completion_response(body, cache_read=8000):
+def completion_response(body, cache_read=8000, *, usage_available=True):
     usage = {"prompt_tokens": 12000, "completion_tokens": 20, "total_tokens": 12020}
     if cache_read is not None:
         usage["prompt_tokens_details"] = {"cached_tokens": cache_read}
     content = "## Goal\nCompare public documented interfaces.\n## Active State\nComparison continues."
-    payload = {"id": "public-response", "created": 0, "model": body["model"], "usage": usage}
+    payload = {"id": "public-response", "created": 0, "model": body["model"]}
+    if usage_available:
+        payload["usage"] = usage
     if body.get("stream"):
         payload.update(object="chat.completion.chunk", choices=[{"index": 0, "finish_reason": "stop",
             "delta": {"role": "assistant", "content": content}}])
@@ -206,7 +208,7 @@ def test_native_template_prefix_covers_real_selected_history(provider, monkeypat
     monkeypatch.syspath_prepend(source)
     from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True, trust_remote_code=False)
-    c, rows = compressor(), history()
+    c, rows = compressor(), history(turn_count=32)
     parent = parent_request(c, rows)
     c.compress(rows, force=True)
     sent = provider[0]
@@ -223,18 +225,28 @@ def test_native_template_prefix_covers_real_selected_history(provider, monkeypat
         return next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
     p, f = render(parent), render(sent)
     stable = render({**parent, "messages": sent["messages"][:-1]}, False)
+    static = render({**parent, "messages": parent["messages"][:1]}, False)
+    page_tokens = 8192  # Offline assessment geometry, not a runtime setting or restore claim.
     # Numeric assertions only; native IDs must never appear even in a failure representation.
-    assert len(stable) > 1000
+    assert lcp(static, p) == len(static)
+    assert len(static) < page_tokens
+    assert len(stable) >= page_tokens
     assert lcp(p, f) >= len(stable)
+    assert lcp(p, f) // page_tokens >= 1
     # Repeating labeled history in the suffix would merely move the cold prefill.
     assert len(f) - len(stable) < len(stable)
     cold_control = {**sent, "messages": [sent["messages"][-1]] + sent["messages"][:-1]}
     assert lcp(p, render(cold_control)) < len(stable)
     tool_control = {**sent, "tools": list(reversed(sent["tools"]))}
     assert lcp(p, render(tool_control)) < len(stable)
-    import json
-    print("PREFIX_NATIVE_COUNTS=" + json.dumps({"parent_tokens": len(p), "summary_tokens": len(f),
-        "stable_tokens": len(stable), "lcp_tokens": lcp(p, f)}))
+    counts = {"parent_tokens": len(p), "summary_tokens": len(f), "stable_tokens": len(stable),
+        "lcp_tokens": lcp(p, f), "suffix_tokens": len(f) - lcp(p, f),
+        "static_prefix_tokens": len(static), "page_tokens": page_tokens,
+        "complete_prefix_pages": lcp(p, f) // page_tokens}
+    receipt = os.environ.get("HERMES_TEST_NATIVE_COUNTS")
+    if receipt:
+        from pathlib import Path
+        Path(receipt).write_text(json.dumps(counts), encoding="utf-8")
 
 
 @pytest.mark.parametrize("failure", ["tool_calls", "function_call", "refusal", "empty", "truncated", "transport"])
@@ -276,6 +288,36 @@ def test_unusable_prefix_answer_falls_back_without_executing_tools(provider, mon
     assert "FOCUS TOPIC" in control and "public interfaces" in control
     assert len(fallback["messages"]) == 1
     assert not fallback.get("tools")
+    assert rows == before and result != rows and c._previous_summary
+
+
+@pytest.mark.parametrize("cache_read,usage_available", [(0, True), (None, True), (None, False)],
+    ids=["zero-summary-cache", "missing-cache-field", "missing-usage"])
+def test_warm_parent_but_summary_cache_miss_uses_bounded_fallback(provider, monkeypatch, cache_read, usage_available):
+    import model_tools
+    monkeypatch.setattr(model_tools, "handle_function_call", lambda *a, **kw: pytest.fail("tool execution forbidden"))
+    c, rows = compressor(), history()
+    before = deepcopy(rows)
+    parent = parent_request(c, rows)
+    atomic_observations = []
+    def respond(transport, request):
+        body = json.loads(request.content)
+        provider.append(body)
+        atomic_observations.append(c._previous_summary is None)
+        if len(provider) == 1:
+            return completion_response(body, cache_read, usage_available=usage_available)
+        return completion_response(body)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    result = c.compress(rows, force=True)
+    assert len(provider) == 2
+    first, fallback = provider
+    assert first["messages"][0] == parent["messages"][0]
+    assert first["tools"] == parent["tools"]
+    assert first["messages"][-1]["role"] == "system"
+    assert len(fallback["messages"]) == 1 and fallback["messages"][0]["role"] == "user"
+    assert not fallback.get("tools")
+    assert first["model"] == fallback["model"] == MODEL
+    assert all(atomic_observations)
     assert rows == before and result != rows and c._previous_summary
 
 

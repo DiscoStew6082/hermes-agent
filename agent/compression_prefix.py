@@ -212,7 +212,11 @@ def try_summary(c, turns, prompt, call_kwargs, route_info):
             if aux._message_field(message, "tool_calls") or aux._message_field(message, "function_call"):
                 return None
             c._validate_summary_response(response)
-            return response
+            from agent.usage_pricing import normalize_usage
+            usage = normalize_usage(getattr(response, "usage", None),
+                provider=req.request_provider, api_mode=c.api_mode)
+            # This detects an observable miss only AFTER the possible cold prefill.
+            return response if usage.cache_read_tokens > 0 else None
     except (aux.AuxiliaryExplicitCancellation, UnscopedSecretError):
         raise
     # health: allow BLE001 -- optional provider/adapter failures must use the bounded path; never log their payload-bearing text

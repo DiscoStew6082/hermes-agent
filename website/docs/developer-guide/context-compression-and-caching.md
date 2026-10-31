@@ -339,6 +339,9 @@ Eligibility requires a bounded final parent request less than 30 seconds old and
 provider-reported cache-read usage for it. That usage is a **retrospective hint**, not proof
 that blocks are still resident: eviction, store timing, domain changes and restore rejection
 can still produce a cold replay. No residency probe or server change is introduced.
+The replay response must itself report positive normalized cache-read usage: zero or
+unavailable cache usage triggers the bounded conventional request even if its summary
+text is valid. This post-response check cannot undo a cold prefill already attempted.
 
 Capture occurs at physical SDK dispatch, after execution middleware and Relay, before
 lossless SDK bulk packing. Only parent `extra_body.chat_template_kwargs` is supported;
@@ -362,8 +365,11 @@ The snapshot is in-memory only, size bounded, consumed on consideration, and cle
 session reset. No transcripts or tokens are logged by this feature.
 
 This does not preserve deleted history after compaction, solve scheduler contention, or
-promise latency/KV reuse. Offline native-prefix tests demonstrate token overlap only;
-summary quality and live restore/speed still require separately approved evaluation.
+promise latency/KV reuse. Offline native acceptance assumes the assessment's 8,192-token
+page geometry and requires at least one complete matching leading page that includes
+historical conversation, not just static headers. This is block-eligible token overlap,
+not evidence that any KV page was actually restored. Summary quality and live restore/speed
+still require separately approved evaluation.
 Enabling the switch on a live profile and restarting its gateway require separate approval.
 
 ### In-place compaction (single stable session id)
