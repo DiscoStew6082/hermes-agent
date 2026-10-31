@@ -147,6 +147,7 @@ def test_real_selected_prefix_reaches_provider_without_changing_parent(provider,
     assert len(replay) > 8
     assert replay == parent["messages"][:len(replay)]
     assert sent["messages"][-1]["role"] == "system"
+    assert rows[1]["content"] not in sent["messages"][-1]["content"]
     assert rows == before
     assert result != rows
     assert c._previous_summary
@@ -225,6 +226,8 @@ def test_native_template_prefix_covers_real_selected_history(provider, monkeypat
     # Numeric assertions only; native IDs must never appear even in a failure representation.
     assert len(stable) > 1000
     assert lcp(p, f) >= len(stable)
+    # Repeating labeled history in the suffix would merely move the cold prefill.
+    assert len(f) - len(stable) < len(stable)
     cold_control = {**sent, "messages": [sent["messages"][-1]] + sent["messages"][:-1]}
     assert lcp(p, render(cold_control)) < len(stable)
     tool_control = {**sent, "tools": list(reversed(sent["tools"]))}

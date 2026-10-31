@@ -27,6 +27,17 @@ def _accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
 
 
 class SummaryDispatchMixin:
+    def _prefix_summary_prompt(self, budget, focus, memory, has_user_turn):
+        if getattr(self, "prefix_reuse_enabled", False) is not True:
+            return None
+        # Reuse the contract builder, not the transcript text: otherwise the cold suffix
+        # would contain the entire history again and defeat the purpose of prefix reuse.
+        return self._build_summary_prompt(
+            "Use only the preceding user, assistant and tool conversation messages as source. "
+            "The leading system prompt and tool definitions are not summary source.",
+            budget, focus, memory, has_user_turn, source_above=True,
+        )
+
     def _validate_summary_response(self, response: Any) -> str:
         """Shared guard: an empty, refused or truncated checkpoint must never replace history."""
         from agent.context_compressor import (

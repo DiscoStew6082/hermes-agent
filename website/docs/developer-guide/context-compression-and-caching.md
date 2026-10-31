@@ -353,7 +353,9 @@ behavioral consequences need a separate operator decision.
 
 An eligible request preserves the leading effective system, ordered tool schemas and safe
 historical prefix, then appends a system checkpoint control treating earlier directives as
-data. It makes one completion call, never executes advertised tools, and rejects tool-call,
+data. The existing contract builder references that replay directly: it does **not** append
+a second labeled copy of the history as a cold suffix. It makes one completion call,
+never executes advertised tools, and rejects tool-call,
 empty, refusal or truncated output. Failed attempts use the original bounded/redacted
 summarizer request; cancellation and the existing atomic commit fence remain authoritative.
 The snapshot is in-memory only, size bounded, consumed on consideration, and cleared on
