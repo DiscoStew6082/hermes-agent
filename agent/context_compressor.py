@@ -66,8 +66,9 @@ logger = logging.getLogger(__name__)
 # the pin reaches the retry's whole synchronous call chain and cannot leak into the stalled attempt or any
 # unrelated auxiliary call. Coverage is the single ``_generate_summary`` LLM call only. That is one call per
 # compression run (its only non-recursive call site is the compress path; the two recursive calls are the
-# deliberate main-model retry that must NOT re-issue the pin). The summary call is the ONLY auxiliary LLM
-# call a lean compaction attempt makes (#96603) — there are no sibling digest calls.
+# deliberate main-model retry that must NOT re-issue the pin). Summary dispatch is the only auxiliary
+# work in lean mode (#96603); an opted-in prefix attempt may fall back to the bounded request.
+# There are no sibling digest calls.
 _SUMMARY_ROUTE_PIN: contextvars.ContextVar[Optional[dict[str, Any]]] = (
     contextvars.ContextVar("hermes_summary_route_pin", default=None)
 )
@@ -2283,6 +2284,7 @@ class ContextCompressor(
     def _reset_session_compaction_state(self) -> None:
         """Shared per-session reset for /new, /reset and session end."""
         # A handoff may carry role="user" only for alternation, so role alone can't prove a human turn existed.
+        self._compression_prefix_envelope = None
         self._previous_summary = self._summary_has_user_turn = self._last_summary_error = None
         self._last_aux_model_failure_error = self._last_aux_model_failure_model = None
         # The model the aux lane actually resolved for the most recent summary call (an ``auto`` route
@@ -2816,8 +2818,9 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, prefix_reuse_enabled: bool = False,
     ):
+        self.prefix_reuse_enabled = prefix_reuse_enabled
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
         self.tail_mode = tail_mode if tail_mode in ("legacy", "lean") else "lean"
@@ -2905,6 +2908,8 @@ class ContextCompressor(
 
     def update_from_response(self, usage: dict[str, Any]):
         """Update tracked token usage from API response."""
+        from agent.compression_prefix import note_usage
+        note_usage(self, usage)
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
@@ -3794,8 +3799,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self.summary_model = ""  # empty = use main model
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
-    def _call_summary_llm(self, prompt: str, prompt_started_at: float) -> str:
-        """Issue the single aux summary call; return validated content text.
+    def _call_summary_llm(self, prompt: str, prompt_started_at: float, turns: Optional[list] = None) -> str:
+        """Dispatch the optional prefix attempt or bounded summary; return validated content text.
         Raises RuntimeError for empty content or a length-truncated (PARTIAL) summary so the failure
         routes through main-model fallback + cooldown instead of wiping the compacted turns."""
         # call_llm writes the route it actually selected; never pre-resolve a second, stale pair.
@@ -3822,64 +3827,36 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # Per-attempt observable (#114594): with this line a stalled attempt is distinguishable from a slow
         # one — silence before it is prompt build, silence after it is the summary provider.
         logger.info(
-            "Compression summary call dispatched: model=%s prompt_chars=%s prompt_build_ms=%s",
+            "Compression summary call dispatched: model=%s bounded_prompt_chars=%s prompt_build_ms=%s",
             self.summary_model or self.model, f"{len(prompt):,}", _latency_info["prompt_build_ms"],
         )
+        _conventional_dispatched = False
         try:
             # Compression is atomic: shield the summary call from gateway interrupts. Re-entrant.
             with aux_interrupt_protection():
-                response = call_llm(**call_kwargs)
+                from agent.compression_prefix import try_summary
+                response = try_summary(self, turns, prompt, call_kwargs, _aux_route) if turns is not None else None
+                if response is None:
+                    _conventional_dispatched = True
+                    _aux_call_start = time.monotonic()
+                    response = call_llm(**call_kwargs)
         finally:
             route_known = bool(_aux_route.get("provider") and _aux_route.get("model"))
             _aux_model = _aux_route.get("model") or self.summary_model or self.model or ""
             # Remember the resolved model for the failure path: an ``auto`` route picks one per call
             # without setting ``summary_model``, so only this names it in the user warning (#116472).
             self._last_aux_resolved_model = _aux_model or None
-            self._record_aux_compression_call(
-                prompt_messages=call_kwargs["messages"],
-                # max_tokens is intentionally absent; .get() keeps the telemetry hook from breaking the call.
-                max_tokens=call_kwargs.get("max_tokens"),
-                duration_ms=int((time.monotonic() - _aux_call_start) * 1000),
-                aux_provider=_aux_route.get("provider") or self.provider or "",
-                aux_model=_aux_model,
-                effective_aux_context=self.context_length if route_known and _aux_model == self.model else None,
-                phase_timings=_latency_info,
-            )
-        if self._compression_cancelled():
-            raise AuxiliaryExplicitCancellation()
-        # Reasoning-field fallback (DeepSeek/Qwen/Kimi put the summary in reasoning_content); capped.
-        content = extract_content_or_reasoning(response, max_reasoning_chars=8000)
-        where = f"(provider={self.provider or 'auto'} model={self.summary_model or self.model})"
-        # Some OpenAI-compatible proxies (e.g. cmkey.cn, one-api channels) return a well-formed HTTP 200
-        # with an empty or whitespace-only ``content`` instead of an error or empty ``choices``. That
-        # payload passes ``_validate_llm_response`` (a ``message`` exists), so it reaches here and would
-        # otherwise be stored as a prefix-only summary with no body — silently wiping the compacted turns
-        # and making the model forget the in-progress task (#11978, #11914). Treat empty content as a
-        # failure so it routes through the same main-model fallback + cooldown machinery as a transport
-        # error, rather than replacing real context with an empty summary.
-        if not content.strip():
-            raise RuntimeError(f"Context compression LLM returned empty content {where}")
-        if _is_refusal_response(response, content):
-            # Treat a refusal as unusable content. This deliberately reuses the
-            # established fallback/cooldown/abort path for an empty body, so it
-            # can never be committed as `_previous_summary`.
-            raise RuntimeError(f"Context compression LLM returned refusal content {where}")
-        # A finish_reason of "length" means the summarizer hit its output token cap mid-generation: the text
-        # present is PARTIAL. Persisting a partial summary as the compaction checkpoint silently truncates
-        # the conversation's memory — the cut-off text replaces the real middle turns AND is fed back into
-        # every subsequent iterative update prompt, compounding the loss across compactions. Treat it as a
-        # failure so it routes through the same main-model fallback + abort machinery as other degraded
-        # responses instead of becoming a checkpoint. (Ported from earendil-works/pi#7048.)
-        # A length stop means the merged rolling summary is partial — persisting it would silently drop the
-        # tail of the merge and feed the cut-off text into every later micro-compact pass. Leave the
-        # exchange unabsorbed instead; a later pass retries it. (Same class as _generate_summary's guard;
-        # pi#7048.)
-        if _response_finish_reason(response) == "length":
-            raise RuntimeError(
-                f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
-                f"token cap and the summary is incomplete {where}"
-            )
-        return content
+            if _conventional_dispatched:
+                self._record_aux_compression_call(
+                    prompt_messages=call_kwargs["messages"],
+                    max_tokens=call_kwargs.get("max_tokens"),
+                    duration_ms=int((time.monotonic() - _aux_call_start) * 1000),
+                    aux_provider=_aux_route.get("provider") or self.provider or "",
+                    aux_model=_aux_model,
+                    effective_aux_context=self.context_length if route_known and _aux_model == self.model else None,
+                    phase_timings=_latency_info,
+                )
+        return self._validate_summary_response(response)
 
     def _generate_summary(
         self, turns_to_summarize: list[dict[str, Any]], focus_topic: Optional[str] = None,
@@ -3920,7 +3897,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             has_user_turn = self._transcript_has_real_user_turn(turns_to_summarize)
         prompt = self._build_summary_prompt(content_to_summarize, summary_budget, focus_topic, memory_context, has_user_turn)
         try:
-            content = self._call_summary_llm(prompt, prompt_started_at)
+            content = self._call_summary_llm(prompt, prompt_started_at, turns_to_summarize)
             # Strip <think> blocks: they would be stored, injected, and compounded on every iterative update.
             from agent.agent_runtime_helpers import strip_think_blocks
             content = strip_think_blocks(None, content).strip() or content

@@ -289,6 +289,7 @@ compression:
   #   "claude-sonnet": 0.35  # overrides" below.
   target_ratio: 0.20         # How much of threshold to keep as tail (default: 0.20)
   tail_mode: lean            # Tail retention policy: lean | legacy (default: lean)
+  same_model_prefix_reuse: false  # Optional safe local-GLM prefix replay (see below)
   protect_last_n: 20         # Minimum protected tail messages (default: 20)
   min_tail_user_messages: 1  # Real user messages guaranteed in the tail (default: 1)
   codex_gpt55_autoraise: true  # gpt-5.5 on Codex OAuth: raise trigger to 85% (default: true)
@@ -314,10 +315,10 @@ auxiliary:
 | `threshold_tokens` | `null` | int or `null` | Optional absolute cap on the trigger: when set, compaction fires at the lower of the ratio trigger and this count. `null` = ratio-only |
 | `model_thresholds` | `{}` | map | Per-model overrides of `threshold`. Keys are substring-matched against the model name (longest match wins); `"<provider>:<substring>"` keys apply only on that provider. The small-context floor still applies on top (see below) |
 | `target_ratio` | `0.20` | 0.10-0.80 | Controls tail protection token budget: `threshold_tokens × target_ratio` (legacy mode only — `lean` uses its own clamp) |
-| `tail_mode` | `lean` | `lean`, `legacy` | Tail retention policy. `legacy` keeps a `target_ratio`-sized verbatim tail (~100K+ tokens on big-window models). `lean` keeps a clamped tail of `2.5% × context window` (10K floor, 25K cap) and instead carries continuity in the summary: a detailed identifier-preserving session log (produced by the same single summary request — lean compaction makes exactly one auxiliary LLM call per attempt), a mechanically extracted anchor index (PR numbers, SHAs, paths, error strings — regex, never paraphrased), every real user message quoted verbatim (newest-first budget), and a `session_search` recovery pointer so the agent can re-access anything summarized away. Oversized regions are evenly sampled into the summarizer input (with explicit elision markers) rather than triggering extra calls. Result on 500K-token real sessions: ~49K retained vs ~162K, with higher recall when paired with recovery (see `evals/compaction/results/`). Old tool results inside the lean tail are demoted to one-line stubs carrying a recovery pointer |
+| `tail_mode` | `lean` | `lean`, `legacy` | Tail retention policy. `legacy` keeps a `target_ratio`-sized verbatim tail (~100K+ tokens on big-window models). `lean` keeps a clamped tail of `2.5% × context window` (10K floor, 25K cap) and instead carries continuity in the summary: a detailed identifier-preserving session log (produced by the same single summary request — lean compaction normally makes one auxiliary LLM call; an opted-in prefix attempt may fail over to one conventional call), a mechanically extracted anchor index (PR numbers, SHAs, paths, error strings — regex, never paraphrased), every real user message quoted verbatim (newest-first budget), and a `session_search` recovery pointer so the agent can re-access anything summarized away. Oversized regions are evenly sampled into the summarizer input (with explicit elision markers) rather than triggering extra calls. Result on 500K-token real sessions: ~49K retained vs ~162K, with higher recall when paired with recovery (see `evals/compaction/results/`). Old tool results inside the lean tail are demoted to one-line stubs carrying a recovery pointer |
 | `protect_last_n` | `20` | ≥1 | Minimum number of recent messages always preserved |
 | `min_tail_user_messages` | `1` | ≥1 | Minimum number of REAL (actionable) user messages guaranteed to survive in the uncompressed tail. `1` = the existing single last-user anchor (behavior-preserving default). Raise to e.g. `3` to keep the last 3 real user turns verbatim even when bulky tool outputs fill the tail token budget. Blank platform echoes, compaction handoffs, and synthetic continuation rows never count toward N. The guarantee wins over the tail token budget — the tail may exceed the budget when the anchor pulls the cut back |
-| `protect_first_n` | `3` | (hardcoded) | System prompt + first exchange always preserved |
+| `protect_first_n` | `3` | ≥0 | Extra leading history rows protected alongside the system prompt; decays after the first compaction. `0` protects only the system prompt |
 | `idle_compact_after_seconds` | `0` | ≥0 seconds | Opt-in: compact up front when a session resumes after this many seconds idle (0 = disabled). Skips when context ≤ threshold × target_ratio; honors cooldown/anti-thrash/lock guards |
 | `codex_gpt55_autoraise` | `true` | bool | Raise the trigger to 85% for gpt-5.4/5.5/5.6 and gpt-6 Astra on the ChatGPT Codex OAuth route (see below). Set `false` to keep the global `threshold` |
 | `codex_gpt55_autoraise_notice` | `true` | bool | Show the one-time Codex gpt-5.5 autoraise notice. Set `false` to keep the 85% autoraise but suppress the banner |
@@ -325,6 +326,43 @@ auxiliary:
 | `codex_responses_native` | `false` | bool | Opt in to OpenAI's server-side compaction on the Responses API. Engages for gpt-5.6-family models on the direct OpenAI API or a ChatGPT Codex subscription, and `gpt-6-astra` (including its `-900k` picker alias) on official Codex OAuth (see below) |
 | `codex_responses_compact_threshold` | `null` | `null` or positive integer | Server-side compaction trigger, read **only when `codex_responses_native: true`** — it never changes when local compression fires; the local trigger is `threshold` (ratio) capped by `threshold_tokens`. `null` follows the resolved local compression trigger with an 8,192 token safety margin. A positive integer remains absolute and only clamps downward when required. Invalid values use automatic behavior. Automatic mode falls back to `200000` when no usable local trigger exists |
 | `in_place` | `true` | bool | Compact on the same session id instead of rotating to a new one (see below) |
+
+### Optional same-model prefix replay
+
+`compression.same_model_prefix_reuse` defaults to `false`. It only considers anonymous
+`custom` GLM runtimes at `http://127.0.0.1:18082[/v1]` using chat completions. Explicit
+auxiliary routes, credentials, reasoning/body overrides, fallback chains and pinned
+retries retain their existing conventional request path; they are never silently
+redirected. Timing controls remain in force on either path.
+
+Eligibility requires a bounded final parent request less than 30 seconds old and positive
+provider-reported cache-read usage for it. That usage is a **retrospective hint**, not proof
+that blocks are still resident: eviction, store timing, domain changes and restore rejection
+can still produce a cold replay. No residency probe or server change is introduced.
+
+Capture occurs at physical SDK dispatch, after execution middleware and Relay, before
+lossless SDK bulk packing. Only parent `extra_body.chat_template_kwargs` is supported;
+other body extensions fall back rather than imposing the parent's output controls on a
+checkpoint. The real selected middle must match the parent's leading history after the
+existing transport removes persistence metadata. No protected head, absorbed handoff, reasoning
+carrier, inline thinking, secret, media projection, per-record elision or sampling gap may be
+reintroduced. A substantial first-compaction window with existing `protect_first_n: 0`
+can qualify in either tail mode; default protected heads and subsequent summary handoffs
+usually cannot. **Do not change retention settings just to force eligibility.** Their
+behavioral consequences need a separate operator decision.
+
+An eligible request preserves the leading effective system, ordered tool schemas and safe
+historical prefix, then appends a system checkpoint control treating earlier directives as
+data. It makes one completion call, never executes advertised tools, and rejects tool-call,
+empty, refusal or truncated output. Failed attempts use the original bounded/redacted
+summarizer request; cancellation and the existing atomic commit fence remain authoritative.
+The snapshot is in-memory only, size bounded, consumed on consideration, and cleared on
+session reset. No transcripts or tokens are logged by this feature.
+
+This does not preserve deleted history after compaction, solve scheduler contention, or
+promise latency/KV reuse. Offline native-prefix tests demonstrate token overlap only;
+summary quality and live restore/speed still require separately approved evaluation.
+Enabling the switch on a live profile and restarting its gateway require separate approval.
 
 ### In-place compaction (single stable session id)
 

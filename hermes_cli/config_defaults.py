@@ -592,11 +592,11 @@ DEFAULT_CONFIG = {
         "threshold_tokens": None,
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
-        # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked
-        # digests, anchor index, verbatim user messages and session_search pointers in the summary
-        # (~3x fewer retained tokens; a few extra summarizer calls at the boundary). "legacy" =
-        # 0.20×threshold verbatim tail (100-240K tokens on big windows).
+        # Lean: clamped 2.5% tail (10K floor / 25K cap), with session log/anchors in the summary.
+        # Legacy: 0.20×threshold verbatim tail (100-240K tokens on big windows).
         "tail_mode": "lean",
+        # Local GLM only, safe unchanged leading selections; cache-read usage is only a hint.
+        "same_model_prefix_reuse": False,
         # protect_last_n: minimum recent messages kept uncompressed, honoured up to a small count
         # floor; the verbatim tail is otherwise token-bounded and never above 20% of the window.
         "protect_last_n": 20,

@@ -27,6 +27,28 @@ def _accepts_keyword_argument(callable_obj: Any, name: str) -> bool:
 
 
 class SummaryDispatchMixin:
+    def _validate_summary_response(self, response: Any) -> str:
+        """Shared guard: an empty, refused or truncated checkpoint must never replace history."""
+        from agent.context_compressor import (
+            _is_refusal_response, _response_finish_reason, _TRUNCATED_SUMMARY_MARKER,
+            extract_content_or_reasoning,
+        )
+        if self._compression_cancelled():
+            raise AuxiliaryExplicitCancellation()
+        content = extract_content_or_reasoning(response, max_reasoning_chars=8000)
+        where = f"(provider={self.provider or 'auto'} model={self.summary_model or self.model})"
+        if not content.strip():
+            raise RuntimeError(f"Context compression LLM returned empty content {where}")
+        if _is_refusal_response(response, content):
+            raise RuntimeError(f"Context compression LLM returned refusal content {where}")
+        # A partial checkpoint would compound its missing tail on every iterative update.
+        if _response_finish_reason(response) == "length":
+            raise RuntimeError(
+                f"Context compression summary was truncated ({_TRUNCATED_SUMMARY_MARKER}): generation hit the output "
+                f"token cap and the summary is incomplete {where}"
+            )
+        return content
+
     def _apply_summary_route(self, call_kwargs: dict, pinned: Optional[dict[str, Any]] = None) -> None:
         """Pin the summary route onto ``call_kwargs`` for both compression entry points.
 
