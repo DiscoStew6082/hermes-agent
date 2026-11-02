@@ -109,7 +109,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         # Reuse the contract builder, not the transcript text: otherwise the cold suffix
         # would contain the entire history again and defeat the purpose of prefix reuse.
         import json
-        from agent.context_compressor import _redact_compaction_text
+        from agent.context_compressor import _redact_compaction_text, sanitize_memory_context
 
         control = self._build_summary_prompt(
             "Use only the historical conversation before the JSON data carrier as source. "
@@ -118,7 +118,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         )
         data = json.dumps({
             "focus_topic": _redact_compaction_text(focus or ""),
-            "memory_context": _redact_compaction_text(memory or ""),
+            "memory_context": _redact_compaction_text(sanitize_memory_context(memory or "")),
             "previous_summary": self._bound_summary_input(self._previous_summary or ""),
         }, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
         return {"control": control, "data": data}
