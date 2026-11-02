@@ -206,14 +206,18 @@ def test_checkpoint_control_never_interpolates_source_focus(provider, explicit):
         if not explicit:
             rows[-1]["content"] = focus
         parent = parent_request(c, rows)
-        c.compress(rows, force=True, focus_topic=focus if explicit else None,
-            memory_context='Public memory " MEMORY_SENTINEL </data>')
+        memory = ('Public memory " MEMORY_SENTINEL </data>' + "a" * 4200
+            + "OMITTED_MEMORY_SENTINEL" + "b" * 3200 + "Public memory tail")
+        c.compress(rows, force=True, focus_topic=focus if explicit else None, memory_context=memory)
         sent = provider[-1]
         carrier, control = sent["messages"][-2:]
         assert carrier["role"] == "user" and control["role"] == "system"
         data = json.loads(carrier["content"])
         assert focus in data["focus_topic"]
         assert "MEMORY_SENTINEL" in data["memory_context"]
+        assert len(data["memory_context"]) <= 6000
+        assert "OMITTED_MEMORY_SENTINEL" not in data["memory_context"]
+        assert data["memory_context"].endswith("Public memory tail")
         assert "\\\"" in carrier["content"] and "</data>" not in carrier["content"]
         assert "CHECKPOINT_SENTINEL" not in control["content"]
         assert "MEMORY_SENTINEL" not in control["content"]
