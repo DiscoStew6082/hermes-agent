@@ -355,10 +355,14 @@ usually cannot. **Do not change retention settings just to force eligibility.** 
 behavioral consequences need a separate operator decision.
 
 An eligible request preserves the leading effective system, ordered tool schemas and safe
-historical prefix, then appends a system checkpoint control treating earlier directives as
-data. The existing contract builder references that replay directly: it does **not** append
-a second labeled copy of the history as a cold suffix. It makes one completion call,
-never executes advertised tools, and rejects tool-call,
+historical prefix, then appends an escaped JSON user-data carrier and a fixed system
+checkpoint control. Focus (including protected-tail auto-focus), memory context and prior
+summary stay in the explicitly untrusted carrier, never interpolated into system instructions.
+The shared contract builder references that replay directly: it does **not** append
+a second labeled copy of the history as a cold suffix. The provider callback rechecks freshness
+and makes one physical attempt, preserving progress/cancellation but bypassing credit-budget
+and streaming-to-plain retries for replay only. Ordinary auxiliary retries are unchanged.
+It never executes advertised tools, and rejects tool-call,
 empty, refusal or truncated output. Failed attempts use the original bounded/redacted
 summarizer request; cancellation and the existing atomic commit fence remain authoritative.
 The snapshot is in-memory only, size bounded, consumed on consideration, and cleared on

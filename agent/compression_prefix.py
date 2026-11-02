@@ -143,7 +143,10 @@ def _candidate(c, turns, prompt):
             return None
     elif c._bound_summary_input("\n\n".join(records)) != "\n\n".join(records):
         return None
-    request["messages"] = parent[:1 + len(turns)] + [{"role": "system", "content": _CONTROL + prompt}]
+    request["messages"] = parent[:1 + len(turns)] + [
+        {"role": "user", "content": prompt["data"]},
+        {"role": "system", "content": _CONTROL + prompt["control"]},
+    ]
     if len(json.dumps(request, ensure_ascii=False)) > c._SUMMARY_INPUT_MAX_CHARS:
         return None
     from agent.context_compressor import estimate_messages_tokens_rough, estimate_tokens_rough
@@ -197,12 +200,21 @@ def try_summary(c, turns, prompt, call_kwargs, route_info):
                 req.kwargs.pop(key, None)
                 if key in candidate:
                     req.kwargs[key] = candidate[key]
-            # Queuing and credential/client preparation must not extend the hint's lifetime.
-            if time.monotonic() - captured_at > _TTL_SECONDS:
-                return None
-            dispatched_at = time.monotonic()
+            def send_once(request):
+                nonlocal dispatched_at
+                # Recheck after queueing, preparation AND Relay/hooks, at the provider callback.
+                if c._compression_cancelled():
+                    raise aux.AuxiliaryExplicitCancellation()
+                if time.monotonic() - captured_at > _TTL_SECONDS:
+                    raise TimeoutError("Compaction replay hint expired before dispatch")
+                dispatched_at = time.monotonic()
+                # Bypass the credit retry wrapper. force_stream disables plain-call recovery
+                # when progress requires streaming; without a hook this is a plain single send.
+                return aux._create_with_progress_once(req.client, request, "compression",
+                    force_stream=aux._aux_progress_active())
+
             response = aux._relay_sync_completion(req.client, req.kwargs,
-                provider=req.request_provider, api_mode=c.api_mode)
+                provider=req.request_provider, api_mode=c.api_mode, create=send_once)
             response = aux._validate_llm_response(response, "compression",
                 provider=req.request_provider, base_url=req.base_info)
             choices = getattr(response, "choices", None)
