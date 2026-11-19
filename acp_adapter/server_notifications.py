@@ -59,7 +59,18 @@ class DelegationNotificationsMixin:
                 and event.get("origin_ui_session_id", "") in ("", state.session_id)
             )
 
-        drain = asyncio.create_task(asyncio.to_thread(process_registry.drain_notifications, owns_event=owns))
+        def drain_for_owner():
+            from tools.process_registry_notifications import format_process_notification, should_surface_notification
+
+            batch = process_registry.drain_notifications(owns_event=owns)
+            if self._durable_terminal_completions and state.session_id not in self._terminal_replay_scanned:
+                for event in process_registry.restore_acp_completions(state.session_id):
+                    if should_surface_notification(event):
+                        batch.append((event, format_process_notification(event)))
+                self._terminal_replay_scanned.add(state.session_id)
+            return batch
+
+        drain = asyncio.create_task(asyncio.to_thread(drain_for_owner))
         try:
             batch = await asyncio.shield(drain)
         except asyncio.CancelledError:
@@ -68,6 +79,14 @@ class DelegationNotificationsMixin:
                 process_registry.completion_queue.put(event)
             raise
         for index, (event, text) in enumerate(batch):
+            if event.get("type") == "completion" and not (
+                event.get("session_key") or event.get("origin_ui_session_id")
+            ):
+                # The registry admits unaddressed legacy records for single-session
+                # consumers. ACP cannot attribute one to any loaded conversation.
+                logger.warning("Dropping ownerless ACP terminal completion: process_id=%s",
+                               event.get("session_id", ""))
+                continue
             try:
                 await self._deliver_delegation_completion(state, event, text)
             except BaseException:
@@ -84,7 +103,21 @@ class DelegationNotificationsMixin:
 
         claim, accepted, attempted = None, False, False
         prompt_task = None
+        durable_terminal = None
         try:
+            if self._durable_terminal_completions and event.get("type") == "completion":
+                from tools.process_registry_notifications import format_process_notification
+                from tools.process_registry_results import pending_acp_completion, settle_acp_completion
+
+                identity = (event.get("session_id", ""), state.session_id, event.get("started_at"))
+                durable_terminal = await asyncio.to_thread(pending_acp_completion, *identity)
+                if durable_terminal:
+                    # Use the same forced-redacted text on live admission and
+                    # restart so a crash after transcript commit cannot repeat the turn.
+                    text = format_process_notification(durable_terminal)
+                elif event.get("acp_pending"):
+                    accepted = True  # Expired, suppressed, settled or invalid since the scan.
+                    return
             claiming = asyncio.create_task(asyncio.to_thread(claim_event_delivery, event, "acp"))
             try:
                 claim = await asyncio.shield(claiming)
@@ -109,7 +142,10 @@ class DelegationNotificationsMixin:
             if recorded:
                 # The result-handling turn can inspect its own receipt. Waiting until
                 # its reply finishes makes that turn wait on its own acknowledgement.
-                await asyncio.to_thread(complete_event_delivery, event, claim)
+                if durable_terminal:
+                    await asyncio.to_thread(settle_acp_completion, *identity)
+                else:
+                    await asyncio.to_thread(complete_event_delivery, event, claim)
                 accepted = True
             if prompt_task is not None:
                 response = await prompt_task

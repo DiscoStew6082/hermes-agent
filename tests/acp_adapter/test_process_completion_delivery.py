@@ -75,7 +75,7 @@ def completion_event(session_key, session_id, command):
 
 
 @pytest.mark.asyncio
-async def test_process_completion_reaches_its_acp_conversation(tmp_path):
+async def test_process_completion_reaches_its_acp_conversation(tmp_path, caplog):
     process_registry.completion_queue.queue.clear()
     parent, editor = OfflineParent(), Editor()
     server = HermesACPAgent(SessionManager(agent_factory=lambda: parent))
@@ -87,6 +87,13 @@ async def test_process_completion_reaches_its_acp_conversation(tmp_path):
         # Keyed foreign completions must remain pending, not leak into this editor.
         process_registry.completion_queue.put(
             completion_event("another-acp-session", "proc_foreign111", "/bin/echo FOREIGN"))
+        foreign_origin = completion_event("", "proc_origin918", "/bin/echo FOREIGN_ORIGIN")
+        foreign_origin["origin_ui_session_id"] = "another-acp-session"
+        process_registry.completion_queue.put(foreign_origin)
+        legacy = completion_event("", "proc_legacy918", "/bin/echo LEGACY")
+        del legacy["session_key"]
+        legacy["output"] = "LEGACY"
+        process_registry.completion_queue.put(legacy)
         process_registry.completion_queue.put(
             completion_event(sid, "proc_owned918", f"/bin/echo {MARKER}"))
 
@@ -95,10 +102,13 @@ async def test_process_completion_reaches_its_acp_conversation(tmp_path):
         assert len(delivered) == 1 and delivered[0][0] == sid
         assert "FOREIGN" not in "".join(text for _, text in editor.messages)
         assert any(MARKER in message for message in parent.seen_background)
+        assert not any("LEGACY" in message for message in parent.seen_background)
+        assert any("ownerless" in record.message and "proc_legacy918" in record.message
+                   for record in caplog.records)
 
         # The foreign event was re-queued for its owner, never consumed here.
         remaining = list(process_registry.completion_queue.queue)
-        assert [evt.get("command") for evt in remaining] == ["/bin/echo FOREIGN"]
+        assert [evt["session_id"] for evt in remaining] == ["proc_foreign111", "proc_origin918"]
         # (Wake persistence into the transcript is pinned by test_delegation_delivery.)
     finally:
         close = getattr(server, "aclose", None)
