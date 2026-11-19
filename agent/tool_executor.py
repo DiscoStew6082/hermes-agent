@@ -414,14 +414,15 @@ def _unwrap_tool_search_call(
         from tools import tool_search as _ts
         if function_name != _ts.TOOL_CALL_NAME:
             return function_name, function_args, None
-        underlying, underlying_args, err = _ts.resolve_underlying_call(function_args)
+        scoped_names = _tool_search_scoped_names(agent)
+        underlying, underlying_args, err = _ts.resolve_underlying_call(function_args, flat_mcp_names=scoped_names)
         if err or not underlying:
             return function_name, function_args, None
         if underlying == _ts.CONNECTOR_BATCH_SENTINEL:
             # Both executors retain the wrapper: scope/probe/hooks run per entry
             # in the batch dispatcher, not against a synthetic registry name.
             return function_name, function_args, None
-        if underlying not in _tool_search_scoped_names(agent):
+        if underlying not in scoped_names:
             # Session-gated GUI tools name their missing surface (#120413);
             # anything else keeps the generic block.
             return function_name, function_args, _ts.scope_block_reason(underlying)

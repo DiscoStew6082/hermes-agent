@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from tools.registry import tool_error
-from tools.tool_search_catalog import BRIDGE_TOOL_NAMES, _registry_entry
+from tools.tool_search_catalog import BRIDGE_TOOL_NAMES, _registry_entry, _registry_toolset
 
 logger = logging.getLogger("tools.tool_search")
 
@@ -136,13 +136,38 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
         return None
 
 
-def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, Any]], Optional[str]]:
+def _flat_mcp_arguments(
+    name: str, entry: dict[str, Any], allowed_names: Iterable[str],
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Recover only declared fields for an MCP tool in the caller's deferred catalog."""
+    if name not in allowed_names or not name.startswith("mcp__"):
+        return None, None
+    if not (_registry_toolset(name) or "").startswith("mcp-"):
+        return None, None
+    siblings = {key: value for key, value in entry.items() if key != "name"}
+    if not siblings:
+        return None, None
+    from tools.registry import registry
+
+    parameters = (registry.get_schema(name) or {}).get("parameters")
+    properties = parameters.get("properties") if isinstance(parameters, dict) else None
+    if not isinstance(properties, dict) or not siblings.keys() <= properties.keys():
+        return None, ("tool_call flat MCP arguments must all be declared tool properties; "
+                      "use the explicit 'arguments' envelope.")
+    return siblings, None
+
+
+def normalize_tool_call_entries(
+    args: dict[str, Any], *, flat_mcp_names: Iterable[str] = (),
+) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Normalize ``tool_call`` arguments into a ``calls[]`` list of entries.
 
     Accepts the advertised batch shape ``{"calls": [{"name", "arguments"}, ...]}``
     and, tolerantly, the legacy single shape ``{"name": ..., "arguments": ...}``
     (a single call is a batch of one). Each entry's ``arguments`` is coerced to
-    a dict (JSON strings parsed, ``None`` → ``{}``). Returns ``(entries, None)``
+    a dict (JSON strings parsed, ``None`` → ``{}``). An in-scope MCP call may
+    use declared sibling fields only when the explicit envelope is absent.
+    Returns ``(entries, None)``
     or ``([], error_message)``.
     """
     raw_calls = args.get("calls")
@@ -173,6 +198,10 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
         if name in BRIDGE_TOOL_NAMES:
             return [], f"tool_call cannot invoke '{name}' (it is itself a bridge tool)"
         raw_args = raw.get("arguments")
+        if len(raw_calls) == 1 and "arguments" not in raw:
+            raw_args, err = _flat_mcp_arguments(name, raw, flat_mcp_names)
+            if err:
+                return [], err
         if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
             # "" / whitespace is how some OpenAI-compatible gateways spell "no arguments" for a
             # parameterless tool (#83937); the loop already treats an empty outer arguments string

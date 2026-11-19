@@ -725,6 +725,53 @@ class TestDeferredCallSchemaProbe:
         assert result.get("ok") is True
         assert result.get("doc") == "abc"
 
+    @pytest.mark.parametrize("entry, expected, constraint", [
+        ({"agentId": "target", "prompt": '{"text":"🧪"}\n', "notifyOnFinish": True},
+         {"agentId": "target", "prompt": '{"text":"🧪"}\n', "notifyOnFinish": True}, None),
+        ({"agentId": "target", "prompt": "hi", "unknown": 1}, None, None),
+        ({"agentId": "target"}, None, "required"),
+        ({"agentId": "target", "prompt": ["hi"]}, None, "type"),
+        ({"agentId": "sibling", "prompt": "sibling", "notifyOnFinish": True,
+          "arguments": {"agentId": "nested", "prompt": "canonical"}},
+         {"agentId": "nested", "prompt": "canonical"}, None),
+        ({"agentId": "target", "prompt": "hi", "arguments": None}, None, "required"),
+        ({"agentId": "target", "prompt": "hi", "arguments": "{"}, None, None),
+    ])
+    def test_flat_mcp_entry_respects_concrete_schema(self, entry, expected, constraint):
+        import model_tools
+
+        name = "mcp__paseo_fixture__send_agent_prompt"
+        toolset = "mcp-paseo_fixture"
+        calls = []
+        self._register_schema(name, toolset, {
+            "type": "object",
+            "properties": {
+                "agentId": {"type": "string"},
+                "prompt": {"type": "string"},
+                "notifyOnFinish": {"type": "boolean"},
+            },
+            "required": ["agentId", "prompt"],
+        }, calls)
+        envelope = {"calls": [{"name": name, **entry}]}
+        result = json.loads(model_tools.handle_function_call(
+            "tool_call", envelope, enabled_toolsets=[toolset],
+        ))
+        if expected is None:
+            assert calls == []
+            assert "error" in result
+            if constraint:
+                assert result["constraint"] == constraint
+                if constraint == "required" and "arguments" not in entry:
+                    assert "missing required argument(s): prompt." in result["error"]
+        else:
+            assert calls == [expected]
+            assert result["args"] == expected
+            blocked = json.loads(model_tools.handle_function_call(
+                "tool_call", envelope, enabled_toolsets=["todo"],
+            ))
+            assert "not available in this session" in blocked["error"]
+            assert calls == [expected]
+
     def test_invalid_enum_is_blocked_before_dispatch(self):
         import model_tools
 

@@ -579,6 +579,7 @@ def scope_block_reason(name: str) -> str:
 
 
 def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[Iterable[str]] = None,
+                            *, flat_mcp_names: Iterable[str] = (),
                             ) -> tuple[Optional[str], dict[str, Any], Optional[str]]:
     """Parse a ``tool_call`` invocation into (underlying_name, args, error_msg).
 
@@ -596,10 +597,12 @@ def resolve_underlying_call(args: dict[str, Any], session_tool_names: Optional[I
     ``session_tool_names`` is the session's own tool list, when the caller has it. Passed
     through so a core tool this session cannot reach reports *unavailable* rather than
     "call it directly" — the static core list cannot tell the two apart.
+    Dispatchers pass their scoped deferred catalog as ``flat_mcp_names`` to enable
+    flat MCP argument recovery; display and planning callers leave it unset.
 
     On parse error, returns ``(None, {}, error_message)``.
     """
-    entries, err = normalize_tool_call_entries(args)
+    entries, err = normalize_tool_call_entries(args, flat_mcp_names=flat_mcp_names)
     if err:
         return None, {}, err
 
