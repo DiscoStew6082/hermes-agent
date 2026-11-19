@@ -47,6 +47,11 @@ class DelegationNotificationsMixin:
         from tools.process_registry import process_registry
 
         def owns(event):
+            if event.get("type") == "completion":
+                # Terminal background processes: same ownership proof the registry
+                # router applies to ordinary events — plain session-key equality.
+                # Child-process suppression and poll-observed skips stay in the drain.
+                return bool(event.get("session_key")) and event.get("session_key") == state.session_id
             return (
                 event.get("type") == "async_delegation"
                 and bool(event.get("delegation_id"))
