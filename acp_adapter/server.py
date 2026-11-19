@@ -254,6 +254,10 @@ class HermesACPAgent(DelegationNotificationsMixin, SlashCommandsMixin, acp.Agent
         self.session_manager = session_manager or SessionManager()
         self._conn: Optional[acp.Client] = None
         self._completion_task: asyncio.Task | None = None
+        from tools.process_registry_results import acp_terminal_completions_enabled
+
+        self._durable_terminal_completions = acp_terminal_completions_enabled()
+        self._terminal_replay_scanned: set[str] = set()
 
     # ---- Connection lifecycle -----------------------------------------------
 
@@ -801,6 +805,10 @@ class HermesACPAgent(DelegationNotificationsMixin, SlashCommandsMixin, acp.Agent
                 return lambda: reset_edit_approval_requester(token)
 
             _bind_guarded(stack, "session context", _session_context)
+            if self._durable_terminal_completions:
+                from tools.process_registry_results import ACP_TERMINAL_OWNER
+
+                stack.callback(ACP_TERMINAL_OWNER.reset, ACP_TERMINAL_OWNER.set(session_id))
             if approval_cb:
                 _bind_guarded(stack, "approval callback", _approval)
             if edit_approval_requester:

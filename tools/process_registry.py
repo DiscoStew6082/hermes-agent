@@ -37,7 +37,10 @@ from tools.process_registry_notifications import (
 from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_termination import ProcessTerminationMixin
-from tools.process_registry_results import load_completed_results, save_completed_result
+from tools.process_registry_results import (
+    ACP_TERMINAL_OWNER, ProcessResultMixin, load_completed_results, pending_acp_completions, save_completed_result,
+    settle_acp_completion,
+)
 from tools.process_registry_env_log import log_delta_command
 from tools.process_registry_wsl import _is_wsl_launcher_command
 
@@ -582,6 +585,7 @@ class ProcessSession:
     # session was closed at a user boundary (/new) instead of injecting into the NEW one.
     parent_session_id: str = ""
     notify_on_complete: bool = False            # Queue agent notification on exit
+    durable_acp_completion: bool = False        # Only standalone ACP opts in at spawn
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
@@ -671,7 +675,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin):
+class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin, ProcessResultMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
     the gateway asyncio loop (watchers, reset checks) and the cleanup thread."""
@@ -1086,10 +1090,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
     def _new_session(command, task_id, owner_task_id, session_key, cwd, **extra) -> ProcessSession:
         from gateway.session_context import get_session_env
 
+        parent = get_session_env("HERMES_SESSION_ID", "")
         return ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}", command=command, task_id=task_id,
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd,
-            parent_session_id=get_session_env("HERMES_SESSION_ID", ""),
+            parent_session_id=parent,
+            durable_acp_completion=bool(parent and parent == session_key == ACP_TERMINAL_OWNER.get()),
             wsl_chain=_is_wsl_launcher_command(command),
             started_at=time.time(), **extra)
 
@@ -1552,61 +1558,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             session.mark_exited(exit_code, reason, source)
         self._move_to_finished(session)
 
-    def _move_to_finished(self, session: ProcessSession) -> bool:
-        """Move a session from running to finished.
-        Idempotent: kill_process() and the reader thread can both call this; only
-        the FIRST move enqueues the completion notification, so no duplicates.
-        Returns True when this call is the one that persisted the session."""
-        with self._lock:
-            was_running = session.id in self._running
-            if was_running:
-                session._finish_claimed = True
-                session.exited_at = time.time()
-                # Keep the session tracked until its result is durable. A finite
-                # parent must not observe completion and exit during this write.
-                save_completed_result(session)
-                self._running.pop(session.id)
-            self._finished[session.id] = session
-        # Release the retained Popen/PTY handles now: otherwise every
-        # finished-but-unpruned session keeps its stdout pipe (or PTY master)
-        # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
-        # churn can exhaust the gateway's FD limit. On the reader-thread path
-        # the pipe is already at EOF; on the kill/reconcile paths the reader
-        # may still be draining — its next read raises on the closed stream
-        # and the loop exits, dropping at most the unread tail of a process
-        # that was just killed. poll()/wait()/read_log() serve from the
-        # buffered ``output_buffer``, never from the pipe.
-        try:
-            self._publish_finished(session, was_running)
-        finally:
-            # The owner releases waiters only after its notice is queued (or its publish
-            # failed, so a waiter never parks forever). A duplicate leaves the event to it.
-            if was_running or not session._finish_claimed:
-                session._completion_event.set()
-        return was_running
-
-    def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
-        self._release_finished_handles(session)
-        self._write_checkpoint()
-        if was_running and session.notify_on_complete:
-            notification = {
-                "type": "completion",
-                "session_id": session.id,
-                "session_key": session.session_key,
-                "task_id": session.task_id,
-                "owner_task_id": session.owner_task_id,
-                "command": session.command,
-                **({"handoff_note": session.handoff_note} if session.handoff_note else {}),
-                **self._exit_fields(session),
-                # A consumer that relays the output (a bot DM's reply) must know it is not whole.
-                **_completion_output(session),
-                # Stable producer identity across checkpoint recovery (unlike a
-                # consumer-observed completion timestamp).
-                "started_at": session.started_at,
-            }
-            _redact_process_result(notification)
-            self.completion_queue.put(notification)
-
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
         return {
@@ -1803,6 +1754,21 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # Restored payloads from a previous process: an unfiltered drain cannot prove
         # ownership, so leave them for the owner.
         return not (is_async_delegation and evt.get("restored"))
+
+    def restore_acp_completions(self, owner: str) -> list[dict]:
+        """Read old ACP offers, excluding this registry's own live producers."""
+        with self._lock:
+            return pending_acp_completions(owner, {*self._running, *self._finished})
+
+    def _suppress_durable_acp_completion(self, session: ProcessSession) -> None:
+        if session.durable_acp_completion:
+            try:
+                # Serialize against the first save; the caller has already marked the
+                # live observation so a future first save cannot open a pending offer.
+                with self._lock:
+                    settle_acp_completion(session.id, session.session_key, session.started_at)
+            except (OSError, RuntimeError):
+                logger.warning("Could not settle observed ACP completion %s", session.id, exc_info=True)
 
     def restore_completions(self) -> int:
         """Rehydrate durable delegation completions from the LAUNCH profile's ledger, once per
@@ -2014,6 +1980,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # final drain is partial and must not suppress the full completion.
             if not finalizing:
                 self._poll_observed.add(session_id)
+                self._suppress_durable_acp_completion(session)
         if session.detached and not session.output_log:
             result.update(detached=True, note="Process recovered after restart -- output history unavailable")
         return result
@@ -2046,6 +2013,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "total_lines": total_lines, "showing": f"{len(selected)} lines"}
         if exited and observed_completion_output and not finalizing:
             self._completion_consumed.add(session_id)
+            self._suppress_durable_acp_completion(session)
         return result
 
     def wait(self, session_id: str, timeout: int | None = None) -> dict:
@@ -2080,6 +2048,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             result = None
             if session.exited and not self._reader_finalizing(session):
                 self._completion_consumed.add(session_id)
+                self._suppress_durable_acp_completion(session)
                 result = self._exit_snapshot(session, "exited")
             elif _is_interrupted():
                 result = {
@@ -2156,6 +2125,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # the explicit kill result, matching wait/log consumption.
             if consume_output and not finalizing:
                 self._completion_consumed.add(session_id)
+                self._suppress_durable_acp_completion(session)
             return result
         try:
             early = self._signal_kill(session, session_id, consume_output)
@@ -2215,6 +2185,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # so the durable record matches what the caller was told.
             if not self._move_to_finished(session):
                 save_completed_result(session)
+            if consume_output:
+                self._suppress_durable_acp_completion(session)
             self._write_checkpoint()
             return {
                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
