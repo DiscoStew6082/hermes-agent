@@ -68,6 +68,14 @@ class DelegationNotificationsMixin:
                 process_registry.completion_queue.put(event)
             raise
         for index, (event, text) in enumerate(batch):
+            if event.get("type") == "completion" and not (
+                event.get("session_key") or event.get("origin_ui_session_id")
+            ):
+                # The registry admits unaddressed legacy records for single-session
+                # consumers. ACP cannot attribute one to any loaded conversation.
+                logger.warning("Dropping ownerless ACP terminal completion: process_id=%s",
+                               event.get("session_id", ""))
+                continue
             try:
                 await self._deliver_delegation_completion(state, event, text)
             except BaseException:
