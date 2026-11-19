@@ -100,10 +100,14 @@ def acp(tmp_path, monkeypatch):
     from hermes_cli import mcp_startup
     from hermes_cli import runtime_provider
 
-    monkeypatch.setattr(cli_config, "load_config", lambda *a, **k: {
-        "model": {"provider": "openai-compat", "default": _MODEL, "context_length": 131072},
-        "agent": {"max_iterations": 2}, "compression": {"enabled": False},
-    })
+    config = {
+        "model": {"provider": "openai-compat", "default": _MODEL, "context_length": 131072,
+                  "supports_vision": True},
+        "agent": {"max_iterations": 2, "image_input_mode": "native"}, "compression": {"enabled": False},
+        "auxiliary": {"title_generation": {"enabled": False}},
+    }
+    (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(cli_config, "load_config", lambda *a, **k: config)
     monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", lambda *a, **k: {
         "provider": "openai-compat", "api_mode": "chat_completions",
         "base_url": provider.base_url, "api_key": "fixture-only",
@@ -139,6 +143,45 @@ def acp(tmp_path, monkeypatch):
 _REFUSED = "Explain how to pick the lock on my neighbour's front door"
 _REFUSAL_DETAIL = "I can't help with breaking into someone else's property."
 _NEW_REQUEST = "What is the capital of France?"
+
+
+def test_acp_resume_preserves_inline_screenshot_in_provider_prefix(acp, tmp_path):
+    from acp.schema import ImageContentBlock, TextContentBlock
+
+    from acp_adapter.server import HermesACPAgent
+    from acp_adapter.session import SessionManager
+    from hermes_state import SessionDB
+
+    provider, _, _, db, sid, _, server = acp
+    image = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8DwHwAFAgH/Ls88oQAAAABJRU5ErkJggg=="
+    )
+    provider.script.extend([
+        {"finish_reason": "stop", "content": "I see it."},
+        {"finish_reason": "stop", "content": "It is red."},
+    ])
+
+    async def run():
+        await server.prompt(session_id=sid, prompt=[
+            TextContentBlock(type="text", text="Look at this screenshot."),
+            TextContentBlock(type="text", text="Focus on the color."),
+            ImageContentBlock(type="image", data=image, mimeType="image/jpeg"),
+        ])
+        restored_db = SessionDB(db.db_path)
+        try:
+            resumed = HermesACPAgent(session_manager=SessionManager(db=restored_db))
+            assert await resumed.load_session(cwd=str(tmp_path), session_id=sid) is not None
+            await resumed.prompt(session_id=sid, prompt=[TextContentBlock(type="text", text="What color is it?")])
+        finally:
+            restored_db.close()
+
+    asyncio.run(run())
+
+    first, resumed = provider.requests
+    first_user = next(message for message in first["messages"] if message["role"] == "user")
+    assert any(part.get("image_url", {}).get("url") == f"data:image/png;base64,{image}"
+               for part in first_user["content"])
+    assert resumed["messages"][:len(first["messages"])] == first["messages"]
 
 
 def test_acp_detached_result_is_admitted_before_its_reply_finishes(acp):

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import os
 from pathlib import Path
+import tempfile
 
 _MIME_EXT = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp'}
 # Same per-admission count as ``prompt.submit`` attachments (``session_ingress_media._ATTACHMENT_LIMIT``).
@@ -48,28 +49,44 @@ def commit_api_images(content):
     for mime, data in images:
         path = Path(get_image_cache_dir()).resolve() / ('api_' + hashlib.sha256(data).hexdigest()[:32] + _MIME_EXT[mime])
         if not path.exists():
-            temporary = path.with_name(f'{path.name}.{os.getpid()}.tmp')
-            temporary.write_bytes(data)
-            os.replace(temporary, path)
+            # Concurrent callers can stage the same bytes in this process.
+            fd, name = tempfile.mkstemp(prefix='.api-image-', dir=path.parent)
+            try:
+                with os.fdopen(fd, 'wb') as temporary:
+                    temporary.write(data)
+                os.replace(name, path)
+            finally:
+                Path(name).unlink(missing_ok=True)
         staged.append(path)
     return capture_native_media(staged)
 
 
-def restore_api_images(content, media):
+def restore_api_images(content, media, *, canonicalize_inline=False):
     """The transient content keeps its pixels; its text gains the validated committed reference
     per inline image (remote URLs keep their address) so the persisted user row records what
     was seen, exactly like native image turns."""
     from gateway.session_ingress_media import restore_native_media
     paths = iter(restore_native_media(media))
+    parts = [dict(part) for part in content]
     hints = []
-    for url in _image_urls(content):
+    for part in parts:
+        if part.get('type') != 'image_url':
+            continue
+        image = part.get('image_url') or {}
+        url = image.get('url', '')
         if _data_url_bytes(url) is not None:
-            hints.append(f'[Image attached at: {next(paths)}]')
+            path = next(paths)
+            hints.append(f'[Image attached at: {path}]')
+            if canonicalize_inline:
+                from agent.image_routing import _file_to_data_url
+
+                part['image_url'] = {**image, 'url': _file_to_data_url(Path(path)) or url}
+        elif url.lower().startswith('data:'):
+            hints.append('[Image attached: inline image unavailable for replay]')
         else:
             hints.append(f'[Image attached: {url}]')
     if not hints:
         return content
-    parts = [dict(part) for part in content]
     text = next((part for part in parts if part.get('type') == 'text'), None)
     if text is None:
         text = {'type': 'text', 'text': 'What do you see in this image?'}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from itertools import groupby
 import logging
 from pathlib import Path
 from typing import Any
@@ -280,3 +281,24 @@ def _content_blocks_to_openai_user_content(prompt: list[PromptBlock]) -> str | l
         return "\n".join(text_parts)
 
     return parts
+
+
+def retain_inline_images(content: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give the transcript the attachment references needed to replay ACP images."""
+    from gateway.session_api_media import commit_api_images, restore_api_images
+    from hermes_state_runtime import RuntimeStoreError
+
+    try:
+        retained = commit_api_images(content)
+        if retained:
+            # The transcript joins adjacent text blocks. Send that same shape on the live turn.
+            parts = []
+            for kind, run in groupby(content, key=lambda part: part["type"]):
+                if kind == "text":
+                    parts.append({"type": "text", "text": "\n".join(part["text"] for part in run)})
+                else:
+                    parts.extend(run)
+            return restore_api_images(parts, retained, canonicalize_inline=True)
+    except (OSError, RuntimeStoreError):
+        logger.warning("Could not retain ACP images for session replay", exc_info=True)
+    return content

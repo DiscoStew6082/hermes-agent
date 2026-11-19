@@ -27,7 +27,7 @@ from acp.schema import (
 from acp_adapter.auth import TERMINAL_SETUP_AUTH_METHOD_ID, build_auth_methods, detect_provider
 from acp_adapter.commands import SlashCommandsMixin, _estimate_tokens
 from acp_adapter.server_notifications import DelegationNotificationsMixin
-from acp_adapter.content import PromptBlock, _content_blocks_to_openai_user_content, _extract_text
+from acp_adapter.content import PromptBlock, _content_blocks_to_openai_user_content, _extract_text, retain_inline_images
 from acp_adapter.events import (
     AssistantMessageIdAllocator, _build_plan_update_from_todo_result, _send_update, flush_open_tool_calls,
     make_message_cb, make_step_cb, make_thinking_cb, make_tool_progress_cb,
@@ -817,6 +817,11 @@ class HermesACPAgent(DelegationNotificationsMixin, SlashCommandsMixin, acp.Agent
 
             agent._on_session_title = _notify_title_update
             try:
+                if isinstance(user_content, list):
+                    from gateway.session_ingress_media import capture_lease
+
+                    stack.enter_context(capture_lease())
+                    user_content = retain_inline_images(user_content)
                 return agent.run_conversation(
                     user_message=user_content, conversation_history=state.history, task_id=session_id,
                     persist_user_message=user_text or "[Image attachment]",
