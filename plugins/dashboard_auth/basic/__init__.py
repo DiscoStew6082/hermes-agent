@@ -210,13 +210,27 @@ def _resolve_secret(cfg_section: dict) -> bytes:
     return raw.encode("utf-8")
 
 
-def _settings() -> dict:
+def _settings(ctx=None) -> dict:
     """Resolve BasicAuthProvider kwargs from env/config; raises ``SkipRegistration``."""
     section = _load_config_basic_auth_section()
 
     def setting(env_name: str, cfg_key: str) -> str:
         return resolve_env_or_cfg(env_name, section.get(cfg_key, ""))
 
+    # Profile-scope processes never own the dashboard auth registry (plugin_isolation.py:
+    # dashboard auth is owned by the launch process). Skipping here avoids a ~3-minute
+    # registration warning for the provider the host will discard anyway. A MagicMock
+    # ctx (tests) yields a truthy autspec scope_key, so verify against the real helper:
+    # any ctx whose _manager.scope_key isn't a plain string equal to the launch scope is
+    # treated as launch scope (tests, embedders) and falls through to normal resolution.
+    if ctx is not None:
+        from hermes_constants import get_process_hermes_home, hermes_home_key
+        manager = getattr(ctx, "_manager", None)
+        manager_scope = getattr(manager, "scope_key", None)
+        if isinstance(manager_scope, str) and manager_scope and manager_scope != hermes_home_key(get_process_hermes_home()):
+            raise SkipRegistration(
+                "profile-scope process: dashboard auth is owned by the launch scope; "
+                "not registering.", level="debug")
     username = setting("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "username")
     password_hash = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "password_hash")
     plaintext = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "password")
@@ -258,6 +272,7 @@ def register(ctx) -> None:
     password_hash) are configured; a no-op for OAuth / ``--insecure`` setups."""
     global LAST_SKIP_REASON
     LAST_SKIP_REASON = ""
-    kwargs, LAST_SKIP_REASON = register_provider(ctx, logger, _TAG, BasicAuthProvider, _settings)
+    kwargs, LAST_SKIP_REASON = register_provider(
+        ctx, logger, _TAG, BasicAuthProvider, lambda: _settings(ctx))
     if kwargs is not None:
         logger.info("dashboard-auth-basic: registered password provider (username=%s)", kwargs["username"])
