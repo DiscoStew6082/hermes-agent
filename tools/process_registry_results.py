@@ -1,7 +1,7 @@
 """Bounded, profile-local receipts for completed terminal processes.
 
 Receipts are read through process_manage and never adopted as live PIDs.
-Only explicitly opted-in ACP receipts carry a pending notification. Each producer writes its own file so independent one-shot
+Only explicitly opted-in ACP and gateway-local receipts carry a pending notification. Each producer writes its own file so independent one-shot
 parents cannot overwrite each other's results in the running-PID checkpoint.
 """
 
@@ -26,6 +26,7 @@ logger = logging.getLogger("tools.process_registry")
 RESULT_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_RETAINED_RESULTS = 64
 ACP_TERMINAL_OWNER = ContextVar("acp_terminal_owner", default="")
+GATEWAY_TERMINAL_OWNER: ContextVar[tuple[str, str] | None] = ContextVar("gateway_terminal_owner", default=None)
 _PENDING = "acp_completion_pending"
 _RESULT_FIELDS = (
     "id", "command", "cwd", "task_id", "owner_task_id", "session_key",
@@ -49,7 +50,7 @@ class ProcessResultMixin:
                 session.exited_at = time.time()
                 # Keep the session tracked until its result is durable. A finite
                 # parent must not observe completion and exit during this write.
-                if session.durable_acp_completion:
+                if session.durable_acp_completion or session.durable_gateway_completion:
                     save_completed_result(session, acp_pending=(
                         session.notify_on_complete and not self._drain_should_skip(session.id)
                     ))
@@ -147,7 +148,7 @@ def save_completed_result(session, *, acp_pending: bool = False) -> None:
         assert_named_profile_home_live(directory)
         make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
         path = directory / f"{session.id}.json"
-        if session.durable_acp_completion:
+        if session.durable_acp_completion or session.durable_gateway_completion:
             from hermes_cli.active_sessions import _FileLock
 
             with _FileLock(directory / ".acp-completions.lock"):
@@ -163,6 +164,8 @@ def save_completed_result(session, *, acp_pending: bool = False) -> None:
                         "output_limit": session.completion_output_chars or COMPLETION_OUTPUT_CHARS,
                         "handoff_note": redact_sensitive_text(session.handoff_note, force=True),
                     }
+                    if session.durable_gateway_completion:
+                        record[_PENDING]["gateway"] = True
                 atomic_json_write(path, record, mode=0o600)
         else:
             atomic_json_write(path, record, mode=0o600)
@@ -180,18 +183,20 @@ def _read_result(path):
     return record if isinstance(record, dict) else None
 
 
-def _pending_event(record, process_id):
+def _pending_event(record, process_id, *, gateway=False):
     if not record or not re.fullmatch(r"proc_[\w]+", process_id) or record.get("id") != process_id:
         return None
     owner = record.get("session_key")
     pending = record.get(_PENDING)
-    if not isinstance(pending, dict):
+    if not isinstance(pending, dict) or pending.get("gateway", False) is not gateway:
         return None
     started, finished = record.get("started_at"), pending.get("finished_at")
     output_limit = pending.get("output_limit")
     note = pending.get("handoff_note")
     now = time.time()
-    if (not isinstance(owner, str) or not owner or owner != record.get("parent_session_id")
+    parent = record.get("parent_session_id")
+    if (not isinstance(owner, str) or not owner or not isinstance(parent, str) or not parent
+            or (not gateway and owner != parent)
             or record.get("notify_on_complete") is not True
             or any(type(t) not in (int, float) for t in (started, finished))
             or not 0 < started <= finished <= now or now - finished >= RESULT_RETENTION_SECONDS
@@ -212,7 +217,7 @@ def _pending_event(record, process_id):
         "output_cut": max(0, len(output) - output_limit)}
 
 
-def pending_acp_completions(owner: str, tracked: set[str]) -> list[dict]:
+def pending_acp_completions(owner: str | None, tracked: set[str], *, gateway=False) -> list[dict]:
     try:
         paths = _result_paths()
     except OSError:
@@ -222,23 +227,28 @@ def pending_acp_completions(owner: str, tracked: set[str]) -> list[dict]:
     for path in reversed(paths):
         if path.stem in tracked:
             continue
-        event = _pending_event(_read_result(path), path.stem)
-        if event and event["session_key"] == owner:
+        record = _read_result(path)
+        event = _pending_event(record, path.stem, gateway=gateway)
+        if event and (owner is None or event["session_key"] == owner):
+            if gateway:
+                event.update(parent_session_id=record["parent_session_id"], gateway_pending=True)
             events.append(event)
     return events
 
 
-def pending_acp_completion(process_id: str, owner: str, started_at: float) -> dict | None:
+def pending_acp_completion(process_id: str, owner: str, started_at: float, *, parent=None) -> dict | None:
     if not re.fullmatch(r"proc_[\w]+", process_id):
         return None
     path = get_hermes_home() / "logs" / "process-results" / f"{process_id}.json"
-    event = _pending_event(_read_result(path), process_id)
-    if event and (event["session_key"], event["started_at"]) == (owner, started_at):
+    record = _read_result(path)
+    event = _pending_event(record, process_id, gateway=parent is not None)
+    if (event and (event["session_key"], event["started_at"]) == (owner, started_at)
+            and (parent is None or record["parent_session_id"] == parent)):
         return event
     return None
 
 
-def settle_acp_completion(process_id: str, owner: str, started_at: float) -> None:
+def settle_acp_completion(process_id: str, owner: str, started_at: float, *, parent=None) -> None:
     if not re.fullmatch(r"proc_[\w]+", process_id):
         return
     from hermes_cli.active_sessions import _FileLock
@@ -251,7 +261,10 @@ def settle_acp_completion(process_id: str, owner: str, started_at: float) -> Non
     assert_named_profile_home_live(directory)
     with _FileLock(directory / ".acp-completions.lock"):
         record = _read_result(path)
-        if (record and record.get("id") == process_id and _PENDING in record
+        pending = record and record.get(_PENDING)
+        if (isinstance(pending, dict) and record.get("id") == process_id
+                and pending.get("gateway", False) is (parent is not None)
+                and (parent is None or record.get("parent_session_id") == parent)
                 and (record.get("session_key"), record.get("started_at")) == (owner, started_at)):
             del record[_PENDING]
             atomic_json_write(path, record, mode=0o600)

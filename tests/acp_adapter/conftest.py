@@ -16,6 +16,7 @@ default is transparent to them.
 real-wire ACP test files, which receive them by name.
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -47,12 +48,18 @@ def _offline_model_inventory(monkeypatch):
 @pytest.fixture
 def daemon(tmp_path, model_peer, request):
     """An ordinary isolated ``gateway.run`` process: ``(home, descriptor, env, root)``."""
+    with gateway_owner(tmp_path, model_peer, getattr(request, 'param', None)) as running:
+        yield running
+
+
+@contextmanager
+def gateway_owner(tmp_path, model_peer, settings=None, *, boot="gateway", crash=False):
     from tests.gateway.test_normal_runtime_boot import control
 
     home = tmp_path / "state"
-    home.mkdir(mode=0o700)
+    home.mkdir(mode=0o700, exist_ok=True)
     user = tmp_path / "user"
-    user.mkdir()
+    user.mkdir(exist_ok=True)
     root = Path(__file__).resolve().parents[2]
     model_url = f"http://127.0.0.1:{model_peer.server_port}/v1"
     config = {
@@ -61,7 +68,7 @@ def daemon(tmp_path, model_peer, request):
         "model": {"provider": "custom", "default": "local-wire-stub", "base_url": model_url},
         "auxiliary": {"title_generation": {"enabled": False}},
     }
-    for key, value in (request.param.items() if isinstance(getattr(request, 'param', None), dict) else ()):
+    for key, value in (settings.items() if isinstance(settings, dict) else ()):
         config.setdefault(key, {}).update(value)
     (home / "config.yaml").write_text(json.dumps(config))
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TZ") if k in os.environ}
@@ -70,7 +77,9 @@ def daemon(tmp_path, model_peer, request):
                OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=model_url,
                HERMES_ACP_SKIP_CONFIGURED_MCP="1")
     command = [sys.executable, "-m", "gateway.run"]
-    if getattr(request, 'param', None) == 'proposed-acp-descriptor':
+    if boot != "gateway":
+        command.append("--verbose")
+    if settings == 'proposed-acp-descriptor':
         # API-owner handoff only: execution/create/policy stay unmodified. This
         # fixture explicitly distinguishes the proposed advert from shipped HEAD.
         command = [sys.executable, '-c', '''
@@ -85,7 +94,7 @@ AuthorityConnection.describe = describe
 import runpy
 runpy.run_module('gateway.run', run_name='__main__')
 ''']
-    log_path = tmp_path / "gateway.log"
+    log_path = tmp_path / f"{boot}.log"
     with log_path.open("w") as log:
         process = subprocess.Popen(command, cwd=root, env=env,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -104,7 +113,7 @@ runpy.run_module('gateway.run', run_name='__main__')
             yield home, descriptor, env, root
         finally:
             if process.poll() is None:
-                process.send_signal(signal.SIGINT)
+                process.send_signal(signal.SIGKILL if crash else signal.SIGINT)
                 try:
                     process.wait(timeout=20)
                 except subprocess.TimeoutExpired:

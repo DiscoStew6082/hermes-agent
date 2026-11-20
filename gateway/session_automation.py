@@ -308,7 +308,7 @@ def automation_display_metadata(metadata):
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
-    'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick'})
+    'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick', 'terminal_receipt_parent'})
 
 
 def admission_display(payload):
@@ -417,6 +417,11 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
     descriptor.update(automation_notification_metadata(event.metadata))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(_tick_metadata(event.metadata))
+    if parent := event.metadata.get('terminal_receipt_parent'):
+        from gateway.run_terminal_replay import owns_terminal_receipt
+        if not owns_terminal_receipt(authority, ref.session_id, entry.session_id, parent):
+            raise RuntimeStoreError('admission_conflict')
+        descriptor['terminal_receipt_parent'] = parent
     if event.metadata.get('turn_author') is not None:
         from agent.turn_author import parse_turn_author
         descriptor['turn_author'] = parse_turn_author(event.metadata['turn_author'])
@@ -443,6 +448,10 @@ def check_local_automation(authority, ref, row, *, route=None):
     if (entry is None or entry.suspended or (entry.session_id != descriptor['target']
             and authority.db.get_compression_tip(descriptor['target']) != entry.session_id)):
         raise RuntimeStoreError('admission_conflict')
+    if parent := descriptor.get('terminal_receipt_parent'):
+        from gateway.run_terminal_replay import owns_terminal_receipt
+        if not owns_terminal_receipt(authority, ref.session_id, entry.session_id, parent):
+            raise RuntimeStoreError('admission_conflict')
 
 
 def restore_local_automation(authority, ref, row):

@@ -155,6 +155,8 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
     parent_session_id = str(evt.get("parent_session_id") or "").strip()
     if parent_session_id:
         metadata["gateway_session_id"] = parent_session_id
+    if parent := evt.get('terminal_receipt_parent'):
+        metadata['terminal_receipt_parent'] = parent
     if evt.get('_automation_identities'):
         metadata['automation_identities'] = evt['_automation_identities']
     if source.platform == Platform.LOCAL:
@@ -877,6 +879,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """
         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
         source = await asyncio.to_thread(self._build_process_event_source, evt)
+        if evt.get('terminal_receipt_parent') and (source is None or source.platform != Platform.LOCAL):
+            return None  # Never fall through to another transport for a durable local receipt.
         if not source:
             # API-server sessions bind the RAW X-Hermes-Session-Id key, not a structured ``agent:...`` key.
             raw_sid = _raw_process_event_session_id(evt)
@@ -1811,6 +1815,17 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 # wait/log (poll() is read-only and deliberately does NOT mark consumed).
                 if agent_notify and not process_registry.is_completion_consumed(session_id):
                     completion_evt = self._build_process_completion_event(watcher, session, session_id)
+                    if getattr(session, 'durable_gateway_completion', False) is True:
+                        from gateway.run_terminal_replay import offer_terminal
+                        async with self._completion_event_scope(completion_evt):
+                            offered = await offer_terminal(self, completion_evt)
+                        completion_attempts += 1
+                        if offered is False and completion_attempts < _MAX_COMPLETION_INJECTION_ATTEMPTS:
+                            retry_interval = jittered_backoff(
+                                completion_attempts, base_delay=max(interval, 1) * 2,
+                                max_delay=_COMPLETION_INJECTION_RETRY_MAX_DELAY, jitter_ratio=0.0)
+                            continue
+                        break  # Durable local output never goes to the plain-notice fallback.
                     synth_text = format_process_notification(completion_evt)
                     if not synth_text:
                         break

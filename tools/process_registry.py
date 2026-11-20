@@ -38,7 +38,7 @@ from tools.process_registry_checkpoint import ProcessCheckpointMixin
 from tools.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from tools.process_registry_termination import ProcessTerminationMixin
 from tools.process_registry_results import (
-    ACP_TERMINAL_OWNER, ProcessResultMixin, load_completed_results, pending_acp_completions, save_completed_result,
+    ACP_TERMINAL_OWNER, GATEWAY_TERMINAL_OWNER, ProcessResultMixin, load_completed_results, pending_acp_completions, save_completed_result,
     settle_acp_completion,
 )
 from tools.process_registry_env_log import log_delta_command
@@ -585,7 +585,8 @@ class ProcessSession:
     # session was closed at a user boundary (/new) instead of injecting into the NEW one.
     parent_session_id: str = ""
     notify_on_complete: bool = False            # Queue agent notification on exit
-    durable_acp_completion: bool = False        # Only standalone ACP opts in at spawn
+    durable_acp_completion: bool = False        # Standalone ACP owner opted in at spawn
+    durable_gateway_completion: bool = False    # Gateway local owner opted in at spawn
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running
@@ -1096,6 +1097,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             owner_task_id=owner_task_id, session_key=session_key, cwd=cwd,
             parent_session_id=parent,
             durable_acp_completion=bool(parent and parent == session_key == ACP_TERMINAL_OWNER.get()),
+            durable_gateway_completion=bool(parent and session_key and
+                                            (session_key, parent) == GATEWAY_TERMINAL_OWNER.get()),
             wsl_chain=_is_wsl_launcher_command(command),
             started_at=time.time(), **extra)
 
@@ -1760,13 +1763,19 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with self._lock:
             return pending_acp_completions(owner, {*self._running, *self._finished})
 
+    def restore_gateway_completions(self) -> list[dict]:
+        """Read the active profile's gateway offers not owned by a live watcher."""
+        with self._lock:
+            return pending_acp_completions(None, {*self._running, *self._finished}, gateway=True)
+
     def _suppress_durable_acp_completion(self, session: ProcessSession) -> None:
-        if session.durable_acp_completion:
+        if session.durable_acp_completion or session.durable_gateway_completion:
             try:
                 # Serialize against the first save; the caller has already marked the
                 # live observation so a future first save cannot open a pending offer.
                 with self._lock:
-                    settle_acp_completion(session.id, session.session_key, session.started_at)
+                    settle_acp_completion(session.id, session.session_key, session.started_at,
+                                          parent=session.parent_session_id if session.durable_gateway_completion else None)
             except (OSError, RuntimeError):
                 logger.warning("Could not settle observed ACP completion %s", session.id, exc_info=True)
 

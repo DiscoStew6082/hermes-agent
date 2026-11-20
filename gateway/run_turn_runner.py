@@ -1187,6 +1187,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             else:
                 scope.enter_context(api_policy_scope())
                 bind_turn_workspace(policy, self._ctx.session_id)
+                if self._ctx.source.platform == Platform.LOCAL and active_authority(self._runner) is not None:
+                    from gateway.run_terminal_replay import durable_terminal_owner
+                    scope.enter_context(durable_terminal_owner(self._ctx.session_key, self._ctx.session_id))
                 result = self._run_sync_scoped()
             from gateway.session_results import execution_result
             captured = execution_result.get()

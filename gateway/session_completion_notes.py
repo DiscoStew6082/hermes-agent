@@ -29,7 +29,8 @@ def _producer(identity):
 def noted_completion(row):
     """*row* is a local completion admission: a note when it runs with no viewer attached."""
     descriptor = (row or {}).get('payload', {}).get('local_automation_v1')
-    return descriptor is not None and _producer(descriptor['identity']) in _NOTED_PRODUCERS
+    return (descriptor is not None and not descriptor.get('terminal_receipt_parent')
+            and _producer(descriptor['identity']) in _NOTED_PRODUCERS)
 
 
 async def note_if_unviewed(authority, ref, row):
